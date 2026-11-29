@@ -285,6 +285,8 @@ export function buildAssistantTimeline(events: RunEvent[]): AssistantTimelineIte
   const toolOrdinals = new Map<number, number>();
   const lastOutput = new Map<number, Extract<AssistantTimelineItem, { kind: "output" }>>();
   const planItems = new Map<number, Extract<AssistantTimelineItem, { kind: "plan" }>>();
+  /** 每个 run 的终态状态：计划卡按它收尾，避免运行中止后永远停在「执行中」。 */
+  const terminalRunStates = new Map<number, string>();
 
   for (const event of sorted) {
     if (event.parent_run_id && event.kind === "started") {
@@ -307,6 +309,8 @@ export function buildAssistantTimeline(events: RunEvent[]): AssistantTimelineIte
     // 因为编排层的终态事件同样会被短路成"只消费不渲染"。
     if (event.kind === "failed" || event.kind === "cancelled" || event.kind === "completed") {
       const endedAtMs = timestampMs(event);
+      // 记录运行终态：计划卡据此收尾（后端来不及发最后一份计划快照时尤其重要）。
+      terminalRunStates.set(event.run_id, terminalRunStatus(event.kind));
       for (const round of openThinking.get(event.run_id) ?? []) {
         if (!round.active) continue;
         round.active = false;
@@ -452,6 +456,13 @@ export function buildAssistantTimeline(events: RunEvent[]): AssistantTimelineIte
       continue;
     }
     // 未知 kind 与 output_reset 一律忽略：时间线不能因为后端加了新事件类型而崩或清空。
+  }
+  // 计划卡收尾：运行已终止时，未落终态的任务不可能还在进行中。
+  // 后端在运行被中止（应用重启、编排器报错）时来不及发最后一份计划快照，
+  // 不在这里补齐，卡片就会永远转圈。
+  for (const [runId, plan] of planItems) {
+    const runStatus = terminalRunStates.get(runId);
+    if (runStatus) plan.tasks = settlePlanTasks(plan.tasks, runStatus);
   }
   return items.filter(
     (item) => item.kind !== "thinking" || item.active || item.content.trim().length > 0,

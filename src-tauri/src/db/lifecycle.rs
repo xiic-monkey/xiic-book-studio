@@ -12,6 +12,7 @@ pub(super) fn initialize(state: &AppState) -> AppResult<()> {
     crate::index_jobs::recover_running_jobs(state)?;
     crate::index_jobs::enqueue_missing_search_jobs(state)?;
     recover_stale_workflow_runs(state)?;
+    repair_terminal_event_ownership(state)?;
     workflow::rebuild_story_threads(state)
 }
 
@@ -584,11 +585,20 @@ fn recover_stale_workflow_runs(state: &AppState) -> AppResult<()> {
                 [run_id],
                 |row| row.get(0),
             )?;
+            // 归属字段必须与运行表一致（正常写入路径 v2_storage::insert_run_event_with_tool
+            // 同样从 workflow_runs 取值）：补写的终态事件若丢掉 parent_run_id，
+            // 前端会把子任务的终态事件当成主 Agent 事件，子任务行就永远停在
+            // 「等待模型响应」，看起来像界面卡死。
             conn.execute(
                 "INSERT INTO agent_run_events
-                    (run_id, project_id, chapter_id, stage, sequence, kind, delta, status, error, created_at)
+                    (run_id, project_id, chapter_id, stage, sequence, kind, delta, status, error,
+                     parent_run_id, agent_key, agent_role, task_title, created_at)
                  VALUES (?1, ?2, ?3, COALESCE((SELECT stage FROM workflow_runs WHERE id = ?1), ''),
-                         ?4, ?5, '', ?6, ?7, ?8)",
+                         ?4, ?5, '', ?6, ?7,
+                         (SELECT parent_run_id FROM workflow_runs WHERE id = ?1),
+                         (SELECT agent_key FROM workflow_runs WHERE id = ?1),
+                         (SELECT agent_key FROM workflow_runs WHERE id = ?1),
+                         (SELECT task_title FROM workflow_runs WHERE id = ?1), ?8)",
                 params![
                     run_id,
                     project_id,
@@ -601,6 +611,32 @@ fn recover_stale_workflow_runs(state: &AppState) -> AppResult<()> {
                 ],
             )?;
         }
+        Ok(())
+    })
+}
+
+/// 修复历史终态事件丢失的归属字段。
+///
+/// 旧版补写终态事件的路径没有带上 parent_run_id / agent_key / task_title，
+/// 子任务的终态事件因此被前端归到主时间线，子任务行永远停在「等待模型响应」。
+/// 这里按运行表回填：只处理归属为空、而运行表本身有归属的事件，主 Agent 的
+/// 顶层事件（parent_run_id 天然为空）不会被误改。
+fn repair_terminal_event_ownership(state: &AppState) -> AppResult<()> {
+    state.with_conn(|conn| {
+        conn.execute(
+            "UPDATE agent_run_events
+             SET parent_run_id = (SELECT r.parent_run_id FROM workflow_runs r WHERE r.id = agent_run_events.run_id),
+                 agent_key = COALESCE(agent_key, (SELECT r.agent_key FROM workflow_runs r WHERE r.id = agent_run_events.run_id)),
+                 agent_role = COALESCE(agent_role, (SELECT r.agent_key FROM workflow_runs r WHERE r.id = agent_run_events.run_id)),
+                 task_title = COALESCE(task_title, (SELECT r.task_title FROM workflow_runs r WHERE r.id = agent_run_events.run_id))
+             WHERE kind IN ('completed', 'failed', 'cancelled')
+               AND parent_run_id IS NULL
+               AND EXISTS (
+                   SELECT 1 FROM workflow_runs r
+                   WHERE r.id = agent_run_events.run_id AND r.parent_run_id IS NOT NULL
+               )",
+            [],
+        )?;
         Ok(())
     })
 }

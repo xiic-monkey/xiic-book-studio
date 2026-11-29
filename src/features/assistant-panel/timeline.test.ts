@@ -104,6 +104,37 @@ describe("buildAssistantTimeline 的编排事件白名单", () => {
     ]);
     expect(items.map((item) => item.kind)).toEqual(["narration"]);
   });
+
+  it("运行已失败时计划卡收尾，不再停在「执行中」", () => {
+    // 后端在运行被中止时来不及发最后一份计划快照：
+    // 计划快照停在 running，而运行本身已经是终态。
+    const items = buildAssistantTimeline([
+      event({ kind: "started", sequence: 1 }),
+      event({ kind: "plan_updated", sequence: 2, delta: planDelta([{ title: "补充世界观设定", type: "story_architect", status: "running" }]) }),
+      event({ kind: "failed", sequence: 3, status: "failed" }),
+    ]);
+    const plan = items.find((item) => item.kind === "plan");
+    expect(plan?.kind === "plan" && plan.tasks.map((task) => task.status)).toEqual(["failed"]);
+  });
+
+  it("运行被取消时计划卡按取消收尾，未开始的任务算跳过", () => {
+    const items = buildAssistantTimeline([
+      event({ kind: "started", sequence: 1 }),
+      event({ kind: "plan_updated", sequence: 2, delta: planDelta([{ title: "试读", type: "review", status: "running" }, { title: "修订", type: "revision" }]) }),
+      event({ kind: "cancelled", sequence: 3, status: "cancelled" }),
+    ]);
+    const plan = items.find((item) => item.kind === "plan");
+    expect(plan?.kind === "plan" && plan.tasks.map((task) => task.status)).toEqual(["cancelled", "skipped"]);
+  });
+
+  it("运行仍在进行时计划卡保持运行态", () => {
+    const items = buildAssistantTimeline([
+      event({ kind: "started", sequence: 1 }),
+      event({ kind: "plan_updated", sequence: 2, delta: planDelta([{ title: "补充世界观设定", type: "story_architect", status: "running" }]) }),
+    ]);
+    const plan = items.find((item) => item.kind === "plan");
+    expect(plan?.kind === "plan" && plan.tasks.map((task) => task.status)).toEqual(["running"]);
+  });
 });
 
 describe("buildChildTimeline", () => {
@@ -341,6 +372,20 @@ describe("childRunStatusLabel", () => {
       waitingForModel: false,
     });
     expect(childRunState([thinking], "cancelled").running).toBe(false);
+  });
+
+  it("子任务的终态事件带归属时判为已结束，不停在「等待模型响应」", () => {
+    // 后端补写的终态事件必须带 parent_run_id，否则它会被前端归到主时间线，
+    // 子任务行只剩 started 事件，就会永远显示「等待模型响应」。
+    const events = [
+      event({ run_id: 8, parent_run_id: 5, kind: "started", status: "running", sequence: 1 }),
+      event({ run_id: 8, parent_run_id: 5, kind: "failed", status: "failed", sequence: 2 }),
+    ];
+    expect(childRunState(events).running).toBe(false);
+    expect(childRunStatusLabel(events, BASE_TIME + 190_000)).toEqual({
+      statusLabel: "失败",
+      waitingForModel: false,
+    });
   });
 });
 
