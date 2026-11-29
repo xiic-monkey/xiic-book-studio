@@ -242,8 +242,12 @@ pub async fn complete_json_chat(
     user_prompt: &str,
     temperature: f64,
 ) -> AppResult<String> {
+    // 结构化抽取不属于正文生成：对 MiMo 关闭深度思考，否则同样的提示词会从
+    // 19 秒退化到数百秒甚至超时。详见 `extraction_thinking_enabled`。
+    let mut extraction_settings = settings.clone();
+    extraction_settings.thinking_enabled = extraction_thinking_enabled(settings);
     complete_chat_with_format(
-        settings,
+        &extraction_settings,
         api_key,
         system_prompt,
         user_prompt,
@@ -279,6 +283,27 @@ pub async fn complete_json_chat_for_orchestrator(
 /// 客户端超时窗口内完全不返回（实测 280 秒零字节），所以规划请求一律关闭思考；
 /// 深度思考仍然留给正文生成，那里才需要长推理。
 fn planning_thinking_enabled(settings: &AiSettings) -> bool {
+    if normalize_base_url(&settings.base_url)
+        .to_ascii_lowercase()
+        .contains("xiaomimimo")
+    {
+        return false;
+    }
+    settings.thinking_enabled && !settings.thinking_level.eq_ignore_ascii_case("off")
+}
+
+/// 结构化抽取请求是否开启深度思考。
+///
+/// 抽取类请求（章节交接记忆、故事索引、资料对齐、上下文规划）要求模型按固定
+/// 契约产出 JSON，判断依据全部来自正文，不需要长推理。MiMo 开启深度思考时，
+/// 这类请求实测会退化到数百秒甚至超时：章节记忆抽取单次 433 秒（含一次 240 秒
+/// 超时重试），直连同样提示词 300 秒内零字节不返回；关闭思考后稳定 19 秒返回，
+/// 且 `reasoning_tokens` 为 0、JSON 结构不变。
+///
+/// 所以抽取路径对 MiMo 一律关闭思考。这与工具规划路径是同一个已知问题，
+/// 但此前只覆盖了带工具目录的规划请求，JSON 抽取路径漏掉了。
+/// 深度思考仍然留给正文生成，那里才需要长推理。
+fn extraction_thinking_enabled(settings: &AiSettings) -> bool {
     if normalize_base_url(&settings.base_url)
         .to_ascii_lowercase()
         .contains("xiaomimimo")
@@ -1629,6 +1654,67 @@ mod tests {
     #[test]
     fn planning_requests_use_a_shorter_timeout_than_content_requests() {
         assert!(AI_PLAN_TIMEOUT_SECONDS < AI_REQUEST_TIMEOUT_SECONDS);
+    }
+
+    #[test]
+    fn extraction_requests_never_enable_mimo_deep_thinking() {
+        // MiMo 开启深度思考时，结构化抽取请求实测退化到 433~900 秒甚至直接失败；
+        // 关闭思考后稳定 19 秒返回，所以抽取路径必须自己关掉思考。
+        let mimo = AiSettings {
+            base_url: "https://api.xiaomimimo.com/v1".to_string(),
+            model: "mimo-v2.6-flash".to_string(),
+            temperature: 0.1,
+            thinking_enabled: true,
+            thinking_level: "medium".to_string(),
+            has_api_key: true,
+        };
+        assert!(!extraction_thinking_enabled(&mimo));
+
+        // 其他供应商仍按用户设置走。
+        let deepseek = AiSettings {
+            base_url: "https://api.deepseek.com".to_string(),
+            ..mimo
+        };
+        assert!(extraction_thinking_enabled(&deepseek));
+
+        let deepseek_off = AiSettings {
+            thinking_enabled: false,
+            thinking_level: "off".to_string(),
+            ..deepseek
+        };
+        assert!(!extraction_thinking_enabled(&deepseek_off));
+    }
+
+    #[test]
+    fn extraction_requests_disable_mimo_thinking_in_the_built_request() {
+        // 不只是判定函数：最终下发的请求体里必须真的带上 type=disabled，
+        // 否则 MiMo 会退回默认开启深度思考。
+        let mimo = AiSettings {
+            base_url: "https://api.xiaomimimo.com/v1".to_string(),
+            model: "mimo-v2.6-flash".to_string(),
+            temperature: 0.1,
+            thinking_enabled: true,
+            thinking_level: "medium".to_string(),
+            has_api_key: true,
+        };
+        let mut extraction_settings = mimo.clone();
+        extraction_settings.thinking_enabled = extraction_thinking_enabled(&mimo);
+        let request = build_chat_request(&extraction_settings, "sys", "user", 0.1);
+        assert_eq!(
+            request.thinking,
+            Some(ThinkingConfig {
+                kind: "disabled".to_string()
+            })
+        );
+
+        // 正文生成仍然保留深度思考，不受抽取策略影响。
+        let content_request = build_chat_request(&mimo, "sys", "user", 0.35);
+        assert_eq!(
+            content_request.thinking,
+            Some(ThinkingConfig {
+                kind: "enabled".to_string()
+            })
+        );
     }
 
     #[test]
