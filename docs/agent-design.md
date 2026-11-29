@@ -101,10 +101,29 @@ Story Architect 在 `setting`、`outline`、`characters` 阶段即使旧配置�
 - **提交必须有 issues 字段**：`issues` 缺失是「没按契约提交」，不能当成「没有问题」的空提交——工具执行前先过 `tool_runtime::validate_call` 的 schema 校验，解析路径用同一条判据，两者不一致就会漏报。
 - **超时与重试**：客户端级超时只覆盖到响应头，上游若在正文中途停住会无限等待；`ai::read_response_text_bounded` 为所有非流式响应体读取补了一层上限。工具规划调用（`plan_tool_calls_native`）额外做 3 次尝试——实测 MiMO 偶发「连上了但不返回」，重试通常即可拿到结果；供应商明确不支持原生工具调用时不重试。
 - **规划请求与正文请求分开算账**：规划只是「调不调工具、参数是什么」的短决策，用独立短超时 `AI_PLAN_TIMEOUT_SECONDS = 90`（正文仍是 240 秒）。规划路径对 MiMo 一律关闭深度思考（`planning_thinking_enabled`）：MiMo 开启思考时，带工具目录的规划请求实测 280 秒零字节不返回，客户端只能反复超时重试。深度思考仍然留给正文生成。
+- **结构化抽取请求也要关 MiMo 思考**：抽取类请求（章节交接记忆、故事索引、资料对齐、上下文规划）只要模型按固定契约产出 JSON，判断依据全来自正文，不需要长推理。MiMo 开思考时同样退化：章节记忆抽取单次 433 秒（含一次 240 秒超时重试），直连同一提示词 900 秒不返回；关思考后稳定 19 秒返回，`reasoning_tokens` 为 0、JSON 结构不变。所以 `complete_json_chat` 统一用 `extraction_thinking_enabled` 覆盖思考开关——与规划路径是同一个已知问题，此前只覆盖了带工具目录的规划请求，JSON 抽取路径漏掉了。抽取路径共 6 章的回填耗时因此从 41 分钟降到 1 分 51 秒。
 - **重试不许静默**：`plan_tool_calls_native` 的每次重试都通过 `on_retry` 回调把失败原因写回运行事件（`tool_runtime::emit_planning_retry`），界面能看到「第 N 次重试」和原因，而不是长时间停在「正在思考」。
 - **子任务静默要在界面上说清楚**：子 Agent 等模型响应期间不产生任何事件。前端按最后一次事件时间判断，超过 45 秒就把子任务状态标成「等待模型响应 · 已等待 N 秒」（`childRunStatusLabel`），运行中的子任务行常驻显示「单独查看 / 停止」入口，不靠 hover 藏着。
+- **终态事件必须带归属**：任何写入 `agent_run_events` 的路径都要带上 `parent_run_id` / `agent_key` / `task_title`（正常路径 `v2_storage::insert_run_event_with_tool` 从 `workflow_runs` 取值；应用重启后的补偿路径 `db::lifecycle::recover_stale_workflow_runs` 同样要取）。前端按 `parent_run_id` 把事件分流到子任务流：归属丢失的终态事件会被当成主 Agent 事件，子任务行只剩一条 `started`，就会永远停在「等待模型响应」，看起来像界面卡死。
+- **运行终态要收尾计划卡**：后端来不及发最后一份计划快照时（应用重启、取消、编排器报错），计划卡会停在「执行中」。前端 `buildAssistantTimeline` 按同 run 的终态事件调用 `settlePlanTasks` 补齐——进行中的按终态收尾，没开始的算跳过。
 
-## 7. 新增 Agent 检查清单
+## 7. 章节交接记忆的触发链
+
+交接记忆有四个触发点，缺一个就会出现「章节已审批但记忆为空」：
+
+1. **审批采用正文**（`application/use_cases.rs`）：`approve_stage` 采用 draft/revision 后异步生成该章记忆。
+2. **预置上下文构建**（`agent_run_service.rs::prepare_context`）：写作/试读/修订构建 prompt 前补齐前一章记忆。预置上下文会把记忆冻结进 prompt，所以必须在这里补，不能等到发送时。
+3. **legacy 工作流**（`workflow.rs::run_agent_step_impl`）：旧链路补齐前一章记忆。
+4. **Agent 主动请求**（`tool_runtime.rs` 的 `request_chapter_memory` 工具）：Agent 判断某章记忆缺失时按需生成。
+
+两个容易踩的坑：
+
+- **补齐必须发生在 prompt 冻结之前**。预置上下文会把记忆冻进 prompt，所以补齐必须在 `prepare_context`（触发点 2）里做，不能等到发送时。触发点 3 只在 `prepared_context.is_none()` 时执行——这不是漏洞：有预置上下文时，说明它已经在 `prepare_context` 里补齐过了（触发点 2 没有这个限制），重复补只会浪费一次模型调用。
+- **只补直接前一章**。`ensure_predecessor_memory_auto` 按 `chapter_no` 取最大前驱，不是回填全书。全书回填走 `src-tauri/src/bin/backfill_chapter_memory.rs`（`cargo run --bin backfill_chapter_memory -- <db_path> <project_id>`），它跳过已有最新记忆的章节，只补缺失或过期的。
+
+记忆的有效性由 `source_artifact_id` + `source_text_hash` + `normalization_version` 三者共同判定（`current_memory_for_chapter`）：正文被替换、提示词契约升级，旧记忆自动失效不再展示，避免下一章拿到过期事实。
+
+## 8. 新增 Agent 检查清单
 
 - 在 `BUILTIN_AGENT_KEYS` 中登记默认 prompt，并在 `prompts/v2/` 提供 .md 模板。
 - 在 `prompt_templates.rs` 的契约锚点测试中登记该 Agent 的契约片段。
