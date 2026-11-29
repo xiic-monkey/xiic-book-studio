@@ -26,7 +26,7 @@ pub(super) fn build_history_query(
             parts.push(instruction.trim().to_string());
         }
     }
-    let messages = state.list_messages(project_id)?;
+    let messages = state.list_messages(project_id, None)?;
     for message in messages.iter().take(8) {
         if message.role == "human_instruction" || message.role == "revision_feedback" {
             parts.push(message.content.clone());
@@ -301,7 +301,7 @@ pub(super) fn retrieve_history_snippets(
     }
 
     if include_messages {
-        for message in state.list_messages(project_id)?.into_iter().take(40) {
+        for message in state.list_messages(project_id, None)?.into_iter().take(40) {
             if let Some(snippet) =
                 best_snippet_for_text(&message.content, &terms, export_role_label(&message.role))
             {

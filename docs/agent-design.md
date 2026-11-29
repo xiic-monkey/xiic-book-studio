@@ -100,6 +100,9 @@ Story Architect 在 `setting`、`outline`、`characters` 阶段即使旧配置�
 - **边界**：多轮 tool-calling 只作用于试读；draft / revision 等仍是单轮纯文本路径。工具预算是收尾而不是熔断，检索类工具沿用 `MAX_TOOL_ROUNDS = 4`；试读提交循环单独收窄为 3 轮，并对累计发送字符封顶（候选稿正文每轮都会重发）。
 - **提交必须有 issues 字段**：`issues` 缺失是「没按契约提交」，不能当成「没有问题」的空提交——工具执行前先过 `tool_runtime::validate_call` 的 schema 校验，解析路径用同一条判据，两者不一致就会漏报。
 - **超时与重试**：客户端级超时只覆盖到响应头，上游若在正文中途停住会无限等待；`ai::read_response_text_bounded` 为所有非流式响应体读取补了一层上限。工具规划调用（`plan_tool_calls_native`）额外做 3 次尝试——实测 MiMO 偶发「连上了但不返回」，重试通常即可拿到结果；供应商明确不支持原生工具调用时不重试。
+- **规划请求与正文请求分开算账**：规划只是「调不调工具、参数是什么」的短决策，用独立短超时 `AI_PLAN_TIMEOUT_SECONDS = 90`（正文仍是 240 秒）。规划路径对 MiMo 一律关闭深度思考（`planning_thinking_enabled`）：MiMo 开启思考时，带工具目录的规划请求实测 280 秒零字节不返回，客户端只能反复超时重试。深度思考仍然留给正文生成。
+- **重试不许静默**：`plan_tool_calls_native` 的每次重试都通过 `on_retry` 回调把失败原因写回运行事件（`tool_runtime::emit_planning_retry`），界面能看到「第 N 次重试」和原因，而不是长时间停在「正在思考」。
+- **子任务静默要在界面上说清楚**：子 Agent 等模型响应期间不产生任何事件。前端按最后一次事件时间判断，超过 45 秒就把子任务状态标成「等待模型响应 · 已等待 N 秒」（`childRunStatusLabel`），运行中的子任务行常驻显示「单独查看 / 停止」入口，不靠 hover 藏着。
 
 ## 7. 新增 Agent 检查清单
 

@@ -14,7 +14,7 @@ use crate::{
     },
 };
 
-const V2_SCHEMA_VERSION: i64 = 13;
+const V2_SCHEMA_VERSION: i64 = 14;
 
 pub(crate) fn migrate(state: &AppState) -> AppResult<()> {
     state.with_conn(|conn| {
@@ -81,9 +81,83 @@ pub(crate) fn migrate(state: &AppState) -> AppResult<()> {
             apply_migration(conn, 13, migrate_v13)?;
             current = 13;
         }
+        if current < 14 {
+            apply_migration(conn, 14, migrate_v14)?;
+            current = 14;
+        }
         debug_assert!(V2_SCHEMA_VERSION >= current);
         Ok(())
     })
+}
+
+/// v14：多会话并行。会话是一本书里的独立对话线程，
+/// 消息与主 Agent 运行都挂在会话下，不同会话可以同时跑。
+///
+/// 老库没有 `conversations` 表也没有会话列：
+/// - 补上 `messages.conversation_id` / `workflow_runs.conversation_id`；
+/// - 每本书建一条「主会话」，把存量消息与运行全部归入它，
+///   这样升级后老对话不会从界面上消失。
+fn migrate_v14(conn: &Connection) -> AppResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS conversations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER NOT NULL,
+            title TEXT NOT NULL DEFAULT '主会话',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_conversations_project
+            ON conversations(project_id, id);",
+    )?;
+    for (table, column, definition) in [
+        ("messages", "conversation_id", "INTEGER"),
+        ("workflow_runs", "conversation_id", "INTEGER"),
+    ] {
+        if !column_exists(conn, table, column)? {
+            conn.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+            ))?;
+        }
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let projects = {
+        let mut stmt = conn.prepare("SELECT id FROM projects ORDER BY id ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for project_id in projects {
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM conversations WHERE project_id = ?1 ORDER BY id ASC LIMIT 1",
+                params![project_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let conversation_id = match existing {
+            Some(id) => id,
+            None => {
+                conn.execute(
+                    "INSERT INTO conversations (project_id, title, created_at, updated_at)
+                     VALUES (?1, '主会话', ?2, ?2)",
+                    params![project_id, now],
+                )?;
+                conn.last_insert_rowid()
+            }
+        };
+        conn.execute(
+            "UPDATE messages SET conversation_id = ?1
+             WHERE project_id = ?2 AND conversation_id IS NULL",
+            params![conversation_id, project_id],
+        )?;
+        conn.execute(
+            "UPDATE workflow_runs SET conversation_id = ?1
+             WHERE project_id = ?2 AND conversation_id IS NULL",
+            params![conversation_id, project_id],
+        )?;
+    }
+    Ok(())
 }
 
 /// v13：Agent 的工具键与辅助 Skill 许可对齐运行时实际支持范围。
@@ -547,7 +621,7 @@ impl AppState {
         self.with_conn(|conn| {
             conn.query_row(
                 "SELECT id, project_id, chapter_id, stage, output, status, error, elapsed_ms, created_at,
-                        parent_run_id, run_kind, task_title
+                        parent_run_id, run_kind, task_title, conversation_id
                  FROM workflow_runs
                  WHERE project_id = ?1 AND status IN ('streaming', 'running', 'cancellation_requested')
                  ORDER BY id DESC LIMIT 1",
@@ -566,6 +640,7 @@ impl AppState {
                         parent_run_id: row.get(9)?,
                         run_kind: row.get(10)?,
                         task_title: row.get(11)?,
+                        conversation_id: row.get(12)?,
                     })
                 },
             )
@@ -645,7 +720,8 @@ impl AppState {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, project_id, chapter_id, stage, status, error, elapsed_ms,
-                        length(output), created_at, parent_run_id, agent_key, run_kind, task_title
+                        length(output), created_at, parent_run_id, agent_key, run_kind, task_title,
+                        conversation_id
                  FROM workflow_runs
                  WHERE project_id = ?1
                  ORDER BY created_at DESC, id DESC
@@ -667,6 +743,7 @@ impl AppState {
                     agent_key: row.get(10)?,
                     run_kind: row.get(11)?,
                     task_title: row.get(12)?,
+                    conversation_id: row.get(13)?,
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -677,7 +754,8 @@ impl AppState {
         self.with_conn(|conn| {
             conn.query_row(
                 "SELECT id, project_id, chapter_id, stage, input, output, status, error,
-                        elapsed_ms, created_at, parent_run_id, agent_key, run_kind, task_title
+                        elapsed_ms, created_at, parent_run_id, agent_key, run_kind, task_title,
+                        conversation_id
                  FROM workflow_runs WHERE id = ?1",
                 [run_id],
                 |row| {
@@ -696,6 +774,7 @@ impl AppState {
                         agent_key: row.get(11)?,
                         run_kind: row.get(12)?,
                         task_title: row.get(13)?,
+                        conversation_id: row.get(14)?,
                     })
                 },
             )
@@ -707,7 +786,7 @@ impl AppState {
     pub fn list_child_workflow_runs(&self, parent_run_id: i64) -> AppResult<Vec<WorkflowRun>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, project_id, chapter_id, stage, input, output, status, error, elapsed_ms, created_at, parent_run_id, agent_key, run_kind, task_title
+                "SELECT id, project_id, chapter_id, stage, input, output, status, error, elapsed_ms, created_at, parent_run_id, agent_key, run_kind, task_title, conversation_id
                  FROM workflow_runs WHERE parent_run_id = ?1 ORDER BY id ASC",
             )?;
             let rows = stmt.query_map([parent_run_id], |row| {
@@ -726,6 +805,7 @@ impl AppState {
                     agent_key: row.get(11)?,
                     run_kind: row.get(12)?,
                     task_title: row.get(13)?,
+                    conversation_id: row.get(14)?,
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
@@ -1941,6 +2021,49 @@ mod tests {
             })
             .unwrap();
         assert_eq!(enabled, 0);
+    }
+
+    /// v14：老库里没有会话概念，迁移后要自动归入该书的「主会话」，
+    /// 否则升级后用户会发现历史对话全部消失。
+    #[test]
+    fn migrate_v14_backfills_legacy_rows_into_the_default_conversation() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let state = AppState::from_path(file.path().to_path_buf()).unwrap();
+        let project = state
+            .create_project(crate::models::NewProject {
+                title: "迁移测试".to_string(),
+                genre: "测试".to_string(),
+                target_words: 10_000,
+                premise: "测试".to_string(),
+            })
+            .unwrap();
+        state
+            .insert_message_in_conversation(project.id, None, 1, "user", "老消息")
+            .unwrap();
+
+        // 模拟老库：没有会话表，也没有会话列。
+        state
+            .with_conn(|conn| {
+                conn.execute("DELETE FROM conversations", [])?;
+                conn.execute("UPDATE messages SET conversation_id = NULL", [])?;
+                conn.execute("UPDATE workflow_runs SET conversation_id = NULL", [])?;
+                Ok(())
+            })
+            .unwrap();
+
+        state
+            .with_conn(|conn| {
+                migrate_v14(conn)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let conversations = state.list_conversations(project.id).unwrap();
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].title, "主会话");
+        let messages = state.list_messages(project.id, Some(conversations[0].id)).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "老消息");
     }
 
     /// v13：仍然是老库默认工具键的行补上新增的委托型工具；

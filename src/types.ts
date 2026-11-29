@@ -10,6 +10,7 @@ export type {
   ChapterMemoryEntry,
   ChapterMemoryView,
   ContextSegment,
+  Conversation,
   CurrentPlanConfirmationResult,
   CurrentPlanConfirmationStatus,
   PreparedContext,

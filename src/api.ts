@@ -28,6 +28,7 @@ import type {
   DeleteCanonEntryInput,
   LedgerContinuityReport,
   ContinuityReport,
+  Conversation,
   DerivedIndexJob,
   Foreshadowing,
   HistoryCleanupResult,
@@ -242,7 +243,16 @@ export const api = {
     source_artifact_id?: number | null;
     story_architect_mode?: string | null;
     reference_selection?: ReferenceSelection | null;
+    conversation_id?: number | null;
   }) => invokeCommand<OrchestratorTurnResponse>(V2_COMMANDS.startOrchestratorTurn, { input }),
+  listConversations: (projectId: number) =>
+    invokeCommand<Conversation[]>(V2_COMMANDS.listConversations, { projectId }),
+  createConversation: (projectId: number, title?: string | null) =>
+    invokeCommand<Conversation>(V2_COMMANDS.createConversation, { projectId, title: title ?? null }),
+  renameConversation: (projectId: number, conversationId: number, title: string) =>
+    invokeCommand<Conversation>(V2_COMMANDS.renameConversation, { projectId, conversationId, title }),
+  deleteConversation: (projectId: number, conversationId: number) =>
+    invokeCommand<void>(V2_COMMANDS.deleteConversation, { projectId, conversationId }),
   startStoryArchitectRun: (input: {
     project_id: number;
     mode: StoryArchitectMode;

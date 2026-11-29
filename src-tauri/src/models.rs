@@ -298,11 +298,25 @@ pub struct Approval {
     pub created_at: String,
 }
 
+/// 一本书里的一个独立会话（对话线程）。
+///
+/// 多会话并行：每个会话有独立的消息历史与主 Agent 运行，互不阻塞。
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct Conversation {
+    pub id: i64,
+    pub project_id: i64,
+    pub title: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct Message {
     pub id: i64,
     pub project_id: i64,
     pub chapter_id: Option<i64>,
+    #[serde(default)]
+    pub conversation_id: Option<i64>,
     pub role: String,
     pub content: String,
     pub created_at: String,
@@ -328,6 +342,9 @@ pub struct WorkflowRun {
     pub run_kind: String,
     #[serde(default)]
     pub task_title: Option<String>,
+    /// 所属会话（多会话并行时区分不同对话线程）。
+    #[serde(default)]
+    pub conversation_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -349,6 +366,8 @@ pub struct WorkflowRunSummary {
     pub run_kind: String,
     #[serde(default)]
     pub task_title: Option<String>,
+    #[serde(default)]
+    pub conversation_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1282,6 +1301,9 @@ pub struct OrchestratorTurnRequest {
     pub story_architect_mode: Option<String>,
     #[serde(default)]
     pub reference_selection: Option<ReferenceSelection>,
+    /// 消息归属的会话；为空时落到该书的默认会话。
+    #[serde(default)]
+    pub conversation_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -1346,6 +1368,9 @@ pub struct ActiveAgentRun {
     pub run_kind: String,
     #[serde(default)]
     pub task_title: Option<String>,
+    /// 所属会话（多会话并行时区分不同对话线程）。
+    #[serde(default)]
+    pub conversation_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

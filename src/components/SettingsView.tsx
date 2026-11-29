@@ -2,6 +2,7 @@ import {
   ArrowLeft,
   Check,
   AlertCircle,
+  AlertTriangle,
   Bot,
   ChevronDown,
   Sparkles,
@@ -17,6 +18,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Select } from "./Select";
+import { confirmAction } from "./ConfirmDialog";
 import type {
   Agent,
   AiProvider,
@@ -243,6 +245,7 @@ interface SettingsViewProps {
   onSaveCategory: (category: SettingsCategory) => Promise<void>;
   busy: string | null;
   notice: string | null;
+  noticeLevel?: "info" | "warn";
   error: string | null;
 }
 
@@ -272,6 +275,7 @@ export function SettingsView({
   onSaveWritingSkill,
   busy,
   notice,
+  noticeLevel = "info",
   error,
 }: SettingsViewProps) {
   const initialProviderState = buildProviderState(settings, savedProviders);
@@ -553,7 +557,14 @@ export function SettingsView({
   };
 
   const resetAgentPrompt = async (agent: Agent) => {
-    if (!window.confirm(`恢复“${agent.name}”的 V2 默认系统提示词？当前自定义内容将被替换。`)) return;
+    const confirmed = await confirmAction({
+      title: "恢复默认提示词",
+      message: `恢复“${agent.name}”的 V2 默认系统提示词？`,
+      detail: "当前自定义内容将被替换。",
+      confirmLabel: "恢复默认",
+      danger: true,
+    });
+    if (!confirmed) return;
     const saved = await onResetAgentPrompt(agent.id);
     if (saved) {
       setAgentDrafts((current) => ({ ...current, [agent.id]: agentDraftFromAgent(saved) }));
@@ -1391,9 +1402,10 @@ export function SettingsView({
         </header>
         <div className="settings-main-body">
           {(busy && !isTestingConnection) || (notice && !isConnectionSuccessNotice) ? (
-            <div className={`status-banner ${error ? "error" : ""}`}>
+            <div className={`status-banner ${error || noticeLevel === "warn" ? "error" : ""}`}>
               {busy && !isTestingConnection && <Loader2 size={14} className="spin" />}
-              {notice && !error && !busy && <Check size={14} />}
+              {notice && !error && !busy && noticeLevel === "warn" && <AlertTriangle size={14} />}
+              {notice && !error && !busy && noticeLevel !== "warn" && <Check size={14} />}
               <span>{busy ?? error ?? notice}</span>
             </div>
           ) : null}

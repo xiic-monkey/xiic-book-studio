@@ -7,6 +7,7 @@ import {
   buildAssistantTimeline,
   buildChildTimeline,
   childRunState,
+  childRunStatusLabel,
   compactAssistantOutput,
   findInvocation,
   groupReadToolItems,
@@ -148,6 +149,20 @@ describe("buildAssistantTimeline 的过程行", () => {
     expect(items[0]).toMatchObject({ kind: "subagent", title: "重写第三章结尾", agentKey: "draft" });
     expect(items[0]?.kind === "subagent" && items[0].startedAtMs).toBe(BASE_TIME);
   });
+
+  it("运行失败时封口思考行与运行中的工具，计时不再继续", () => {
+    const endedAt = new Date(BASE_TIME + 94_404).toISOString();
+    const items = buildAssistantTimeline([
+      event({ run_id: 5, kind: "thinking_delta", sequence: 1, delta: "在想" }),
+      event({ run_id: 5, kind: "tool_started", sequence: 2, tool_key: "quality_analysis" }),
+      event({ run_id: 5, kind: "failed", sequence: 3, status: "failed", error: "运行已中止", created_at: endedAt }),
+    ]);
+    const thinking = items.find((item) => item.kind === "thinking");
+    expect(thinking?.kind === "thinking" && thinking.active).toBe(false);
+    expect(thinking?.kind === "thinking" && thinking.endedAtMs).toBe(BASE_TIME + 94_404);
+    const tool = items.find((item) => item.kind === "tool");
+    expect(tool?.kind === "tool" && tool.status).toBe("failed");
+  });
 });
 
 describe("计划与工具的派生文案", () => {
@@ -277,6 +292,55 @@ describe("childRunState", () => {
       event({ run_id: 8, kind: "started", status: "running" }),
       event({ run_id: 8, kind: "completed", status: "success" }),
     ])).toEqual({ status: "success", running: false, statusLabel: "已完成" });
+  });
+});
+
+describe("childRunStatusLabel", () => {
+  const started = event({
+    run_id: 8,
+    kind: "started",
+    status: "running",
+    created_at: new Date(BASE_TIME).toISOString(),
+  });
+
+  it("刚有事件时保持常规状态文案", () => {
+    expect(childRunStatusLabel([started], BASE_TIME + 5_000)).toEqual({
+      statusLabel: "执行中",
+      waitingForModel: false,
+    });
+  });
+
+  it("长时间没有新事件时说明它在等模型响应", () => {
+    const label = childRunStatusLabel([started], BASE_TIME + 190_000);
+    expect(label.waitingForModel).toBe(true);
+    expect(label.statusLabel).toBe("等待模型响应 · 已等待 3 分 10 秒");
+  });
+
+  it("已结束的任务不显示等待文案", () => {
+    const done = event({
+      run_id: 8,
+      kind: "completed",
+      status: "success",
+      created_at: new Date(BASE_TIME).toISOString(),
+    });
+    expect(childRunStatusLabel([started, done], BASE_TIME + 190_000)).toEqual({
+      statusLabel: "已完成",
+      waitingForModel: false,
+    });
+  });
+
+  it("run 表已终态但事件流缺终态事件时按结束处理", () => {
+    const thinking = event({
+      run_id: 8,
+      kind: "thinking_start",
+      status: "thinking",
+      created_at: new Date(BASE_TIME).toISOString(),
+    });
+    expect(childRunStatusLabel([thinking], BASE_TIME + 190_000, "failed")).toEqual({
+      statusLabel: "失败",
+      waitingForModel: false,
+    });
+    expect(childRunState([thinking], "cancelled").running).toBe(false);
   });
 });
 

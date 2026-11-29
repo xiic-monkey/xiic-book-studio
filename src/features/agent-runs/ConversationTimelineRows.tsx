@@ -355,7 +355,7 @@ export function AssistantSubagentRow({
         role={toggle ? "button" : undefined}
         tabIndex={toggle ? 0 : undefined}
         aria-expanded={toggle ? expanded : undefined}
-        className={`assistant-tl-row assistant-tl-subagent${expanded ? " is-open" : ""}${toggle ? "" : " is-static"}`}
+        className={`assistant-tl-row assistant-tl-subagent${expanded ? " is-open" : ""}${running ? " is-running" : ""}${toggle ? "" : " is-static"}`}
         onClick={toggle}
         onKeyDown={toggle ? (event) => toggleOnActivation(event.key, event, toggle) : undefined}
       >

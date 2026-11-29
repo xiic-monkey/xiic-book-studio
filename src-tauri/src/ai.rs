@@ -127,6 +127,12 @@ const AI_ORCHESTRATOR_TIMEOUT_SECONDS: u64 = 60;
 const AI_STREAM_MAX_ATTEMPTS: usize = 2;
 /// 工具规划调用的尝试次数。上游偶发「连上了但不返回」，重试一次通常就能拿到结果。
 const AI_PLAN_MAX_ATTEMPTS: usize = 3;
+/// 工具规划请求的超时上限。
+///
+/// 规划只需要模型决定「调不调工具、参数是什么」，属于短决策，不该占用正文生成的
+/// 等待预算。正文请求用 240 秒，规划用 90 秒：失败时能及时暴露并重试，
+/// 而不是让界面长时间停在「正在思考」。
+const AI_PLAN_TIMEOUT_SECONDS: u64 = 90;
 const AI_STREAM_FIRST_CHUNK_TIMEOUT_SECONDS: u64 = 30;
 const AI_RETRY_DELAY_MILLIS: u64 = 1_000;
 
@@ -267,12 +273,30 @@ pub async fn complete_json_chat_for_orchestrator(
     .await
 }
 
+/// 工具规划请求是否开启深度思考。
+///
+/// 规划是短决策，不需要长推理。MiMo 开启深度思考时，带工具目录的请求会在
+/// 客户端超时窗口内完全不返回（实测 280 秒零字节），所以规划请求一律关闭思考；
+/// 深度思考仍然留给正文生成，那里才需要长推理。
+fn planning_thinking_enabled(settings: &AiSettings) -> bool {
+    if normalize_base_url(&settings.base_url)
+        .to_ascii_lowercase()
+        .contains("xiaomimimo")
+    {
+        return false;
+    }
+    settings.thinking_enabled && !settings.thinking_level.eq_ignore_ascii_case("off")
+}
+
+/// 原生协议的工具规划。重试时通过 `on_retry` 把每次失败原因抛给调用方，
+/// 避免重试窗口变成一段完全静默的时间。
 pub async fn plan_tool_calls_native(
     settings: &AiSettings,
     api_key: &str,
     system_prompt: &str,
     user_prompt: &str,
     tools: &[AgentToolDefinition],
+    on_retry: &mut (dyn FnMut(usize, &str) + Send),
 ) -> Result<(Vec<ToolCall>, Option<String>), ToolPlanningError> {
     let mut last_error: Option<ToolPlanningError> = None;
     for attempt in 1..=AI_PLAN_MAX_ATTEMPTS {
@@ -281,8 +305,10 @@ pub async fn plan_tool_calls_native(
             // 供应商不支持原生工具调用是确定性结论，重试没有意义。
             Err(error @ ToolPlanningError::Unsupported(_)) => return Err(error),
             Err(error) => {
+                let message = error.to_string();
                 last_error = Some(error);
                 if should_retry(attempt, AI_PLAN_MAX_ATTEMPTS) {
+                    on_retry(attempt, &message);
                     sleep(Duration::from_millis(AI_RETRY_DELAY_MILLIS)).await;
                 }
             }
@@ -311,8 +337,7 @@ async fn plan_tool_calls_native_once(
         return Ok((Vec::new(), None));
     }
 
-    let thinking_enabled =
-        settings.thinking_enabled && !settings.thinking_level.eq_ignore_ascii_case("off");
+    let thinking_enabled = planning_thinking_enabled(settings);
     let native_tools = tools
         .iter()
         .map(|tool| {
@@ -347,8 +372,8 @@ async fn plan_tool_calls_native_once(
     }
 
     let response = timeout(
-        Duration::from_secs(AI_REQUEST_TIMEOUT_SECONDS),
-        build_client()
+        Duration::from_secs(AI_PLAN_TIMEOUT_SECONDS),
+        build_client_with_timeout(AI_PLAN_TIMEOUT_SECONDS)
             .map_err(ToolPlanningError::Other)?
             .post(format!("{normalized_base_url}/chat/completions"))
             .bearer_auth(api_key)
@@ -359,7 +384,7 @@ async fn plan_tool_calls_native_once(
     .map_err(|_| {
         ToolPlanningError::Other(AppError::Validation(format!(
             "工具规划请求超过 {} 秒仍未完成",
-            AI_REQUEST_TIMEOUT_SECONDS
+            AI_PLAN_TIMEOUT_SECONDS
         )))
     })?
     .map_err(AppError::from)
@@ -447,7 +472,20 @@ pub async fn plan_tool_calls_structured(
         "# 当前任务\n{task_prompt}\n\n# 可用工具\n{}\n\n# 输出协议\n只输出 JSON 对象：{{\"calls\":[{{\"call_id\":\"call-1\",\"tool_key\":\"工具 key\",\"arguments\":{{}}}}]}}。只在确实需要外部证据或创建人工提案时调用；无需工具则输出 {{\"calls\":[]}}。不得调用目录之外的工具。",
         serde_json::to_string_pretty(&catalog)?
     );
-    let raw = complete_chat(settings, api_key, system_prompt, &prompt, 0.0).await?;
+    // 结构化协议同样属于规划请求：关思考、用短超时、少重试。
+    let mut planning_settings = settings.clone();
+    planning_settings.thinking_enabled = planning_thinking_enabled(settings);
+    let raw = complete_chat_with_format_options(
+        &planning_settings,
+        api_key,
+        system_prompt,
+        &prompt,
+        0.0,
+        false,
+        AI_PLAN_TIMEOUT_SECONDS,
+        AI_PLAN_MAX_ATTEMPTS - 1,
+    )
+    .await?;
     let narrative = structured_preamble(&raw);
     parse_structured_tool_calls(&raw).map(|calls| (calls, narrative))
 }
@@ -1557,6 +1595,40 @@ mod tests {
     fn unknown_providers_keep_default_thinking_behavior() {
         assert!(provider_thinking_config("https://example.test/v1", false).is_none());
         assert!(provider_thinking_config("https://example.test/v1", true).is_none());
+    }
+
+    #[test]
+    fn planning_requests_never_enable_mimo_deep_thinking() {
+        // MiMo 开启深度思考时，带工具目录的规划请求实测 280 秒零字节不返回，
+        // 所以规划路径必须自己把思考关掉，不受供应商开关影响。
+        let mimo = AiSettings {
+            base_url: "https://api.xiaomimimo.com/v1".to_string(),
+            model: "mimo-v2.6-flash".to_string(),
+            temperature: 0.35,
+            thinking_enabled: true,
+            thinking_level: "medium".to_string(),
+            has_api_key: true,
+        };
+        assert!(!planning_thinking_enabled(&mimo));
+
+        // 其他供应商仍按用户设置走。
+        let deepseek = AiSettings {
+            base_url: "https://api.deepseek.com".to_string(),
+            ..mimo
+        };
+        assert!(planning_thinking_enabled(&deepseek));
+
+        let deepseek_off = AiSettings {
+            thinking_enabled: false,
+            thinking_level: "off".to_string(),
+            ..deepseek
+        };
+        assert!(!planning_thinking_enabled(&deepseek_off));
+    }
+
+    #[test]
+    fn planning_requests_use_a_shorter_timeout_than_content_requests() {
+        assert!(AI_PLAN_TIMEOUT_SECONDS < AI_REQUEST_TIMEOUT_SECONDS);
     }
 
     #[test]

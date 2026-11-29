@@ -6,7 +6,7 @@ use crate::{
     models::{
         ActionProposal, ActiveAgentRun, Agent, AgentRunRequest, AgentRunSummary, Artifact,
         ArtifactFilters, ArtifactSummary, ConfirmCurrentPlanRequest, CurrentPlanConfirmationResult,
-        DecideActionProposalRequest, DerivedIndexJob, ListActionProposalsRequest,
+        Conversation, DecideActionProposalRequest, DerivedIndexJob, ListActionProposalsRequest,
         OrchestratorTurnRequest, OrchestratorTurnResponse, PreparedContext, ProjectWorkspace,
         ProposalApplyResult, ProviderCapabilities, RevisionRequest, RunEvent,
         RunStoryArchitectRequest,
@@ -47,6 +47,37 @@ impl ApplicationGateway {
         input: OrchestratorTurnRequest,
     ) -> AppResult<OrchestratorTurnResponse> {
         agent_run_service::start_orchestrator_turn(&self.state, input).await
+    }
+
+    // ---------- 会话（多会话并行） ----------
+
+    pub fn list_conversations(&self, project_id: i64) -> AppResult<Vec<Conversation>> {
+        self.state.list_conversations(project_id)
+    }
+
+    pub fn create_conversation(
+        &self,
+        project_id: i64,
+        title: Option<String>,
+    ) -> AppResult<Conversation> {
+        self.state.create_conversation(project_id, title.as_deref().unwrap_or(""))
+    }
+
+    pub fn rename_conversation(
+        &self,
+        project_id: i64,
+        conversation_id: i64,
+        title: String,
+    ) -> AppResult<Conversation> {
+        self.state.rename_conversation(project_id, conversation_id, &title)
+    }
+
+    pub fn delete_conversation(
+        &self,
+        project_id: i64,
+        conversation_id: i64,
+    ) -> AppResult<()> {
+        self.state.delete_conversation(project_id, conversation_id)
     }
 
     pub async fn start_story_architect_run(
@@ -104,7 +135,7 @@ impl ApplicationGateway {
                 chapter_id: None,
             })?,
             approvals: self.state.list_approvals(project_id)?,
-            messages: self.state.list_messages(project_id)?,
+            messages: self.state.list_messages(project_id, None)?,
             workflow_runs: self.state.list_workflow_run_summaries(project_id)?,
             story_threads: self.state.list_story_threads(project_id)?,
             canon_entries: self.state.list_canon_entries(project_id)?,

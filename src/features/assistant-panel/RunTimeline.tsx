@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
 import type { ActionProposal, AgentRunSummary, RunEvent, ToolInvocation } from "../../types";
 import {
@@ -15,6 +15,7 @@ import { proposalTypeLabel, toolLabel } from "../agent-runs/toolLabels";
 import type { AssistantFeedItem, AssistantToolItem } from "./timeline";
 import {
   childRunState,
+  childRunStatusLabel,
   compactAssistantOutput,
   findInvocation,
   planProgressLabel,
@@ -97,12 +98,34 @@ function ChildOutputBlock({ content }: { content: string }) {
   return <p className="assistant-subagent-output">{content}</p>;
 }
 
+/**
+ * 静默计时器：只在存在运行中的子任务时跳动。
+ *
+ * 子 Agent 等模型响应期间不会产生事件，没有这个计时器，界面只能显示
+ * 「执行中」，看起来就像卡死。
+ */
+function useNowTick(active: boolean) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 5_000);
+    return () => window.clearInterval(timer);
+  }, [active]);
+  return now;
+}
+
 function TimelineRows({ items, isMainRun, ...props }: {
   items: AssistantFeedItem[];
   isMainRun: boolean;
 } & Props & Pick<RunTimelineProps, "lastOutputItemId" | "liveOutputItemId" | "onOpenCandidate" | "candidateLabel">) {
   const [childOverrides, setChildOverrides] = useState<Record<number, boolean>>({});
   const { summaries, onRequestPayloads } = props;
+  // 只要这一层里有运行中的子任务，就启动静默计时。
+  const hasRunningChild = items.some(
+    (item) => item.kind === "subagent"
+      && childRunState(props.childEvents?.[item.runId] ?? [], summaries[item.runId]?.run.status).running,
+  );
+  const now = useNowTick(hasRunningChild);
 
   const renderItem = (item: AssistantFeedItem): ReactNode => {
     switch (item.kind) {
@@ -158,14 +181,17 @@ function TimelineRows({ items, isMainRun, ...props }: {
           />
         );
       case "subagent": {
-        const state = childRunState(props.childEvents?.[item.runId] ?? []);
+        const childEvents = props.childEvents?.[item.runId] ?? [];
+        const runStatus = summaries[item.runId]?.run.status;
+        const state = childRunState(childEvents, runStatus);
+        const { statusLabel } = childRunStatusLabel(childEvents, now, runStatus);
         const children = props.childItems?.[item.runId] ?? [];
         const expanded = childOverrides[item.runId] ?? state.running;
         return (
           <AssistantSubagentRow
             key={item.id}
             title={item.title}
-            statusLabel={state.statusLabel}
+            statusLabel={statusLabel}
             running={state.running}
             expanded={expanded}
             onToggle={() => setChildOverrides((current) => ({ ...current, [item.runId]: !expanded }))}

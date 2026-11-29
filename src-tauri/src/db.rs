@@ -23,7 +23,8 @@ use crate::{
     genre_skill,
     models::{
         Agent, AiProvider, AiSettings, Approval, Artifact, ArtifactFilters, Chapter,
-        ChapterMemoryRecord, ChapterPlan, ChapterUpdate, ContinuityLedgerEntry, DerivedIndexJob,
+        ChapterMemoryRecord, ChapterPlan, ChapterUpdate, ContinuityLedgerEntry, Conversation,
+        DerivedIndexJob,
         Foreshadowing, ImportReferenceTextRequest, CanonEntry, Message,
         NewChapter, NewProject, Project, ProjectDetail, ProjectGenreSkill, ProjectUpdate, ReferenceMaterial, RunEvent,
         SaveAgentSettings, SaveAiProvider, SaveAiSettings, SaveChapterPlan, SaveForeshadowing,
@@ -310,15 +311,29 @@ impl AppState {
                     agent_key TEXT,
                     run_kind TEXT NOT NULL DEFAULT 'legacy',
                     task_title TEXT,
+                    conversation_id INTEGER,
                     FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
                     FOREIGN KEY(parent_run_id) REFERENCES workflow_runs(id) ON DELETE SET NULL,
                     FOREIGN KEY(chapter_id) REFERENCES chapters(id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS conversations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_id INTEGER NOT NULL,
+                    title TEXT NOT NULL DEFAULT '主会话',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_conversations_project
+                    ON conversations(project_id, id);
+
                 CREATE TABLE IF NOT EXISTS messages (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     project_id INTEGER NOT NULL,
                     chapter_id INTEGER,
+                    conversation_id INTEGER,
                     role TEXT NOT NULL,
                     content TEXT NOT NULL,
                     created_at TEXT NOT NULL,
@@ -1011,7 +1026,7 @@ impl AppState {
                 chapter_id: None,
             })?,
             approvals: self.list_approvals(project_id)?,
-            messages: self.list_messages(project_id)?,
+            messages: self.list_messages(project_id, None)?,
             workflow_runs: self.list_workflow_runs(project_id)?,
             story_threads: self.list_story_threads(project_id)?,
             canon_entries: self.list_canon_entries(project_id)?,
@@ -2747,9 +2762,9 @@ impl AppState {
                     )?;
                 }
                 conn.execute(
-                    "INSERT INTO messages (project_id, chapter_id, role, content, created_at)
-                     VALUES (?1, ?2, 'human_instruction', ?3, ?4)",
-                    params![project_id, artifact.chapter_id, &message, &timestamp],
+                    "INSERT INTO messages (project_id, chapter_id, conversation_id, role, content, created_at)
+                     VALUES (?1, ?2, ?3, 'human_instruction', ?4, ?5)",
+                    params![project_id, artifact.chapter_id, default_conversation_id(conn, project_id)?, &message, &timestamp],
                 )?;
                 Ok(())
             })();
@@ -2831,9 +2846,9 @@ impl AppState {
                     params![&timestamp, project_id],
                 )?;
                 conn.execute(
-                    "INSERT INTO messages (project_id, chapter_id, role, content, created_at)
-                     VALUES (?1, ?2, 'human_instruction', ?3, ?4)",
-                    params![project_id, chapter_id, &message, &timestamp],
+                    "INSERT INTO messages (project_id, chapter_id, conversation_id, role, content, created_at)
+                     VALUES (?1, ?2, ?3, 'human_instruction', ?4, ?5)",
+                    params![project_id, chapter_id, default_conversation_id(conn, project_id)?, &message, &timestamp],
                 )?;
                 Ok(())
             })();
@@ -2883,7 +2898,7 @@ impl AppState {
     ) -> AppResult<WorkflowRun> {
         self.insert_workflow_run_with_meta(
             project_id, chapter_id, stage, input, output, status, error, elapsed_ms, None, None,
-            "legacy", None,
+            "legacy", None, None,
         )
     }
 
@@ -2902,17 +2917,27 @@ impl AppState {
         agent_key: Option<&str>,
         run_kind: &str,
         task_title: Option<&str>,
+        conversation_id: Option<i64>,
     ) -> AppResult<WorkflowRun> {
         let now = now();
+        // 子任务默认继承父运行所属会话，这样多会话并行时，
+        // 委托出去的子 Agent 事件仍然落在发起它的那条会话里。
+        let conversation_id = match conversation_id {
+            Some(id) => Some(id),
+            None => match parent_run_id {
+                Some(parent_id) => self.conversation_id_for_run(parent_id)?,
+                None => None,
+            },
+        };
         self.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO workflow_runs (project_id, chapter_id, stage, input, output, status, error, elapsed_ms, created_at, parent_run_id, agent_key, run_kind, task_title)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                params![project_id, chapter_id, stage, input, output, status, error, elapsed_ms, now, parent_run_id, agent_key, run_kind, task_title],
+                "INSERT INTO workflow_runs (project_id, chapter_id, stage, input, output, status, error, elapsed_ms, created_at, parent_run_id, agent_key, run_kind, task_title, conversation_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![project_id, chapter_id, stage, input, output, status, error, elapsed_ms, now, parent_run_id, agent_key, run_kind, task_title, conversation_id],
             )?;
             let id = conn.last_insert_rowid();
             conn.query_row(
-                "SELECT id, project_id, chapter_id, stage, input, output, status, error, elapsed_ms, created_at, parent_run_id, agent_key, run_kind, task_title
+                "SELECT id, project_id, chapter_id, stage, input, output, status, error, elapsed_ms, created_at, parent_run_id, agent_key, run_kind, task_title, conversation_id
                  FROM workflow_runs WHERE id = ?1",
                 params![id],
                 map_workflow_run,
@@ -2939,7 +2964,7 @@ impl AppState {
                 return Err(AppError::Validation("运行记录不存在".to_string()));
             }
             conn.query_row(
-                "SELECT id, project_id, chapter_id, stage, input, output, status, error, elapsed_ms, created_at, parent_run_id, agent_key, run_kind, task_title
+                "SELECT id, project_id, chapter_id, stage, input, output, status, error, elapsed_ms, created_at, parent_run_id, agent_key, run_kind, task_title, conversation_id
                  FROM workflow_runs WHERE id = ?1",
                 params![run_id],
                 map_workflow_run,
@@ -2951,7 +2976,7 @@ impl AppState {
     pub fn list_workflow_runs(&self, project_id: i64) -> AppResult<Vec<WorkflowRun>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, project_id, chapter_id, stage, input, output, status, error, elapsed_ms, created_at, parent_run_id, agent_key, run_kind, task_title
+                "SELECT id, project_id, chapter_id, stage, input, output, status, error, elapsed_ms, created_at, parent_run_id, agent_key, run_kind, task_title, conversation_id
                  FROM workflow_runs WHERE project_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 100",
             )?;
             let rows = stmt.query_map(params![project_id], map_workflow_run)?;
@@ -2966,6 +2991,18 @@ impl AppState {
         role: &str,
         content: &str,
     ) -> AppResult<Message> {
+        let conversation_id = self.ensure_conversation(project_id)?.id;
+        self.insert_message_in_conversation(project_id, chapter_id, conversation_id, role, content)
+    }
+
+    pub fn insert_message_in_conversation(
+        &self,
+        project_id: i64,
+        chapter_id: Option<i64>,
+        conversation_id: i64,
+        role: &str,
+        content: &str,
+    ) -> AppResult<Message> {
         let trimmed = content.trim();
         if trimmed.is_empty() {
             return Err(AppError::Validation("消息内容不能为空".to_string()));
@@ -2973,13 +3010,13 @@ impl AppState {
         let now = now();
         self.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO messages (project_id, chapter_id, role, content, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![project_id, chapter_id, role, trimmed, now],
+                "INSERT INTO messages (project_id, chapter_id, conversation_id, role, content, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![project_id, chapter_id, conversation_id, role, trimmed, now],
             )?;
             let id = conn.last_insert_rowid();
             conn.query_row(
-                "SELECT id, project_id, chapter_id, role, content, created_at
+                "SELECT id, project_id, chapter_id, conversation_id, role, content, created_at
                  FROM messages WHERE id = ?1",
                 params![id],
                 map_message,
@@ -2988,14 +3025,159 @@ impl AppState {
         })
     }
 
-    pub fn list_messages(&self, project_id: i64) -> AppResult<Vec<Message>> {
+    /// `conversation_id` 为 None 时返回该书的全部消息；否则只返回该会话的消息。
+    pub fn list_messages(
+        &self,
+        project_id: i64,
+        conversation_id: Option<i64>,
+    ) -> AppResult<Vec<Message>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, project_id, chapter_id, role, content, created_at
-                 FROM messages WHERE project_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 200",
+                "SELECT id, project_id, chapter_id, conversation_id, role, content, created_at
+                 FROM messages WHERE project_id = ?1
+                   AND (?2 IS NULL OR conversation_id = ?2)
+                 ORDER BY created_at DESC, id DESC LIMIT 200",
             )?;
-            let rows = stmt.query_map(params![project_id], map_message)?;
+            let rows = stmt.query_map(params![project_id, conversation_id], map_message)?;
             collect_rows(rows)
+        })
+    }
+
+    // ---------- 会话（多会话并行） ----------
+
+    pub fn list_conversations(&self, project_id: i64) -> AppResult<Vec<Conversation>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, title, created_at, updated_at
+                 FROM conversations WHERE project_id = ?1 ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map(params![project_id], map_conversation)?;
+            collect_rows(rows)
+        })
+    }
+
+    pub fn get_conversation(
+        &self,
+        project_id: i64,
+        conversation_id: i64,
+    ) -> AppResult<Conversation> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT id, project_id, title, created_at, updated_at
+                 FROM conversations WHERE id = ?1 AND project_id = ?2",
+                params![conversation_id, project_id],
+                map_conversation,
+            )
+            .map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    AppError::Validation("会话不存在".to_string())
+                }
+                other => AppError::from(other),
+            })
+        })
+    }
+
+    /// 取该书的默认会话；没有就建一条。老数据在迁移时已经归入默认会话。
+    pub fn ensure_conversation(&self, project_id: i64) -> AppResult<Conversation> {
+        self.get_project(project_id)?;
+        if let Some(existing) = self
+            .list_conversations(project_id)?
+            .into_iter()
+            .next()
+        {
+            return Ok(existing);
+        }
+        self.create_conversation(project_id, "主会话")
+    }
+
+    pub fn create_conversation(
+        &self,
+        project_id: i64,
+        title: &str,
+    ) -> AppResult<Conversation> {
+        self.get_project(project_id)?;
+        let trimmed = title.trim();
+        let title = if trimmed.is_empty() { "新会话" } else { trimmed };
+        let now = now();
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO conversations (project_id, title, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?3)",
+                params![project_id, title, now],
+            )?;
+            let id = conn.last_insert_rowid();
+            conn.query_row(
+                "SELECT id, project_id, title, created_at, updated_at
+                 FROM conversations WHERE id = ?1",
+                params![id],
+                map_conversation,
+            )
+            .map_err(AppError::from)
+        })
+    }
+
+    pub fn rename_conversation(
+        &self,
+        project_id: i64,
+        conversation_id: i64,
+        title: &str,
+    ) -> AppResult<Conversation> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::Validation("会话标题不能为空".to_string()));
+        }
+        self.get_conversation(project_id, conversation_id)?;
+        let now = now();
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE conversations SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                params![trimmed, now, conversation_id],
+            )?;
+            Ok(())
+        })?;
+        self.get_conversation(project_id, conversation_id)
+    }
+
+    /// 删除会话：连带清掉它下面的消息与运行记录。至少保留一个会话。
+    pub fn delete_conversation(
+        &self,
+        project_id: i64,
+        conversation_id: i64,
+    ) -> AppResult<()> {
+        self.get_conversation(project_id, conversation_id)?;
+        let remaining = self.list_conversations(project_id)?.len();
+        if remaining <= 1 {
+            return Err(AppError::Validation(
+                "至少保留一个会话".to_string(),
+            ));
+        }
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM messages WHERE conversation_id = ?1",
+                params![conversation_id],
+            )?;
+            conn.execute(
+                "DELETE FROM workflow_runs WHERE conversation_id = ?1",
+                params![conversation_id],
+            )?;
+            conn.execute(
+                "DELETE FROM conversations WHERE id = ?1",
+                params![conversation_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn conversation_id_for_run(&self, run_id: i64) -> AppResult<Option<i64>> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT conversation_id FROM workflow_runs WHERE id = ?1",
+                    params![run_id],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten())
         })
     }
 
@@ -3663,11 +3845,12 @@ impl AppState {
                     map_approval,
                 )?;
                 conn.execute(
-                    "INSERT INTO messages (project_id, chapter_id, role, content, created_at)
-                     VALUES (?1, ?2, 'approval_note', ?3, ?4)",
+                    "INSERT INTO messages (project_id, chapter_id, conversation_id, role, content, created_at)
+                     VALUES (?1, ?2, ?3, 'approval_note', ?4, ?5)",
                     params![
                         project_id,
                         artifact.chapter_id,
+                        default_conversation_id(conn, project_id)?,
                         format!("{} 已人工通过。{}", stage, note.trim()),
                         &now
                     ],
@@ -3986,10 +4169,11 @@ impl AppState {
                 }
 
                 conn.execute(
-                    "INSERT INTO messages (project_id, chapter_id, role, content, created_at)
-                     VALUES (?1, NULL, 'approval_note', ?2, ?3)",
+                    "INSERT INTO messages (project_id, chapter_id, conversation_id, role, content, created_at)
+                     VALUES (?1, NULL, ?2, 'approval_note', ?3, ?4)",
                     params![
                         project_id,
+                        default_conversation_id(conn, project_id)?,
                         format!("人工确认创作基准。{}", note.trim()),
                         &timestamp
                     ],
@@ -4181,10 +4365,11 @@ impl AppState {
                 }
                 if data_changed || bible_created {
                     conn.execute(
-                        "INSERT INTO messages (project_id, chapter_id, role, content, created_at)
-                         VALUES (?1, NULL, 'approval_note', ?2, ?3)",
+                        "INSERT INTO messages (project_id, chapter_id, conversation_id, role, content, created_at)
+                         VALUES (?1, NULL, ?2, 'approval_note', ?3, ?4)",
                         params![
                             project_id,
+                            default_conversation_id(conn, project_id)?,
                             if baseline_ready {
                                 format!(
                                     "确认当前计划：本次确认 {} 张资料卡、{} 个章节计划。{}",
@@ -4445,10 +4630,11 @@ impl AppState {
                     return Err(AppError::Validation("创作基准不存在".to_string()));
                 }
                 conn.execute(
-                    "INSERT INTO messages (project_id, chapter_id, role, content, created_at)
-                     VALUES (?1, NULL, 'approval_note', ?2, ?3)",
+                    "INSERT INTO messages (project_id, chapter_id, conversation_id, role, content, created_at)
+                     VALUES (?1, NULL, ?2, 'approval_note', ?3, ?4)",
                     params![
                         project_id,
+                        default_conversation_id(conn, project_id)?,
                         format!("确认当前计划的审校结论。{}", note.trim()),
                         &timestamp
                     ],
@@ -4754,6 +4940,27 @@ fn query_artifact_by_id(conn: &Connection, id: i64) -> AppResult<Artifact> {
 
 fn now() -> String {
     Utc::now().to_rfc3339()
+}
+
+/// 取（必要时创建）该书的默认会话。必须在已有连接上调用，避免嵌套取连接。
+fn default_conversation_id(conn: &Connection, project_id: i64) -> AppResult<i64> {
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM conversations WHERE project_id = ?1 ORDER BY id ASC LIMIT 1",
+            params![project_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    let now = now();
+    conn.execute(
+        "INSERT INTO conversations (project_id, title, created_at, updated_at)
+         VALUES (?1, '主会话', ?2, ?2)",
+        params![project_id, now],
+    )?;
+    Ok(conn.last_insert_rowid())
 }
 
 fn retryable_artifact_insert_error(error: &AppError) -> bool {
@@ -5320,9 +5527,10 @@ fn map_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         id: row.get(0)?,
         project_id: row.get(1)?,
         chapter_id: row.get(2)?,
-        role: row.get(3)?,
-        content: row.get(4)?,
-        created_at: row.get(5)?,
+        conversation_id: row.get(3)?,
+        role: row.get(4)?,
+        content: row.get(5)?,
+        created_at: row.get(6)?,
     })
 }
 
@@ -5342,6 +5550,17 @@ fn map_workflow_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkflowRun> {
         agent_key: row.get(11)?,
         run_kind: row.get(12)?,
         task_title: row.get(13)?,
+        conversation_id: row.get(14)?,
+    })
+}
+
+fn map_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
+    Ok(Conversation {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        title: row.get(2)?,
+        created_at: row.get(3)?,
+        updated_at: row.get(4)?,
     })
 }
 
@@ -5618,6 +5837,89 @@ fn dedupe_approvals(conn: &Connection) -> AppResult<()> {
 mod tests {
     use super::*;
     use crate::models::{NewProject, SaveCanonEntry, ToolProtocol};
+
+    /// 多会话并行：每个会话的消息与运行彼此隔离，子任务继承父运行的会话。
+    #[test]
+    fn conversations_isolate_messages_and_runs() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let state = AppState::from_path(temp.path().to_path_buf()).unwrap();
+        let project = state
+            .create_project(NewProject {
+                title: "多会话测试".to_string(),
+                genre: "测试".to_string(),
+                target_words: 10_000,
+                premise: "测试".to_string(),
+            })
+            .unwrap();
+
+        let first = state.create_conversation(project.id, "会话 A").unwrap();
+        let second = state.create_conversation(project.id, "会话 B").unwrap();
+        assert_ne!(first.id, second.id);
+
+        state
+            .insert_message_in_conversation(project.id, None, first.id, "user", "A 的消息")
+            .unwrap();
+        state
+            .insert_message_in_conversation(project.id, None, second.id, "user", "B 的消息")
+            .unwrap();
+
+        let first_messages = state.list_messages(project.id, Some(first.id)).unwrap();
+        assert_eq!(first_messages.len(), 1);
+        assert_eq!(first_messages[0].content, "A 的消息");
+        assert_eq!(first_messages[0].conversation_id, Some(first.id));
+        let second_messages = state.list_messages(project.id, Some(second.id)).unwrap();
+        assert_eq!(second_messages.len(), 1);
+        assert_eq!(second_messages[0].content, "B 的消息");
+
+        // 父运行属于会话 A 时，委托出去的子任务必须跟着落在会话 A。
+        let parent = state
+            .insert_workflow_run_with_meta(
+                project.id,
+                None,
+                "orchestrator",
+                "输入",
+                "",
+                "running",
+                None,
+                0,
+                None,
+                Some("orchestrator"),
+                "orchestrator",
+                Some("主 Agent"),
+                Some(first.id),
+            )
+            .unwrap();
+        assert_eq!(parent.conversation_id, Some(first.id));
+        let child = state
+            .insert_workflow_run_with_meta(
+                project.id,
+                None,
+                "draft",
+                "输入",
+                "",
+                "running",
+                None,
+                0,
+                Some(parent.id),
+                Some("draft"),
+                "subagent",
+                Some("草稿"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(child.conversation_id, Some(first.id));
+
+        // 删除会话会带走它的消息与运行。
+        state.delete_conversation(project.id, second.id).unwrap();
+        assert!(state.list_messages(project.id, Some(second.id)).unwrap().is_empty());
+        assert!(state
+            .list_conversations(project.id)
+            .unwrap()
+            .iter()
+            .all(|item| item.id != second.id));
+        // 至少保留一个会话。
+        assert!(state.delete_conversation(project.id, first.id).is_err());
+    }
 
     #[test]
     fn initializes_database_and_defaults() {
@@ -5982,6 +6284,7 @@ mod tests {
                     Some("chapter_review"),
                     "subagent",
                     Some("第 1 章试读检查"),
+                    None,
                 )
                 .unwrap();
             let cancelling = state
@@ -5997,6 +6300,7 @@ mod tests {
                     None,
                     Some("orchestrator"),
                     "orchestrator",
+                    None,
                     None,
                 )
                 .unwrap();
@@ -6551,6 +6855,11 @@ mod tests {
             .unwrap_or_default()
             .contains("应用重启前未完成"));
         assert_eq!(runs[0].output, "部分输出");
+
+        let events = reopened.list_run_events(runs[0].id, 0).unwrap();
+        let last = events.last().unwrap();
+        assert_eq!(last.kind, "failed");
+        assert_eq!(last.status, "failed");
     }
 
     #[test]
@@ -7614,7 +7923,7 @@ mod tests {
             .any(|item| item.contains("世界观") && !item.contains("设定")));
         assert!(state.get_story_bible(project.id).unwrap().is_none());
         assert!(state.active_story_arc(project.id).unwrap().is_none());
-        assert!(state.list_messages(project.id).unwrap().is_empty());
+        assert!(state.list_messages(project.id, None).unwrap().is_empty());
     }
 
     #[test]

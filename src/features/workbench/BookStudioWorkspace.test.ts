@@ -8,8 +8,10 @@ import {
   formatReviewInstructions,
   foundationStageReadiness,
   isFeedScrolledToBottom,
+  isOrchestratorRunActive,
   isTopLevelStreamingRun,
   parseReviewIssues,
+  resolveEventConversationId,
   parseReviewSummary,
   partialConfirmationNotice,
   scrollFeedToBottom,
@@ -227,6 +229,34 @@ describe("chapterProgressLabel", () => {
   });
 });
 
+describe("isOrchestratorRunActive", () => {
+  it("reports a run as active while it has no terminal event", () => {
+    expect(isOrchestratorRunActive(12, [{ run_id: 12, kind: "started" }], "running")).toBe(true);
+  });
+
+  it("reports a run as finished once the timeline carries a terminal event", () => {
+    expect(isOrchestratorRunActive(12, [
+      { run_id: 12, kind: "started" },
+      { run_id: 12, kind: "completed" },
+    ], null)).toBe(false);
+  });
+
+  it("trusts the run summary when the timeline missed the terminal event", () => {
+    // SSE 断连或会话路由丢事件时，时间线可能缺少 completed；
+    // 运行摘要的 status 才是权威结果，否则「停止」按钮会一直卡在原地。
+    expect(isOrchestratorRunActive(12, [{ run_id: 12, kind: "started" }], "success")).toBe(false);
+  });
+
+  it("treats a cancelled or failed run as finished", () => {
+    expect(isOrchestratorRunActive(12, [], "cancelled")).toBe(false);
+    expect(isOrchestratorRunActive(12, [], "failed")).toBe(false);
+  });
+
+  it("is idle without a parent run", () => {
+    expect(isOrchestratorRunActive(null, [], null)).toBe(false);
+  });
+});
+
 describe("partialConfirmationNotice", () => {
   it("reports the adopted cards and the stages that are still missing", () => {
     const notice = partialConfirmationNotice({
@@ -377,11 +407,44 @@ describe("isTopLevelStreamingRun", () => {
     parent_run_id: null,
     run_kind: "legacy",
     task_title: null,
+    conversation_id: null,
   };
 
   it("keeps only root non-orchestrator runs in the central artifact stream", () => {
     expect(isTopLevelStreamingRun(run)).toBe(true);
     expect(isTopLevelStreamingRun({ ...run, parent_run_id: 99, run_kind: "subagent" })).toBe(false);
     expect(isTopLevelStreamingRun({ ...run, run_kind: "orchestrator" })).toBe(false);
+  });
+});
+
+describe("resolveEventConversationId", () => {
+  it("routes a top-level event to the conversation that started the run", () => {
+    expect(resolveEventConversationId(
+      { run_id: 10, parent_run_id: null },
+      { 10: 7 },
+      3,
+    )).toBe(7);
+  });
+
+  it("routes a delegated child event to its parent conversation", () => {
+    expect(resolveEventConversationId(
+      { run_id: 11, parent_run_id: 10 },
+      { 10: 7 },
+      3,
+    )).toBe(7);
+  });
+
+  it("falls back to the active conversation when the run is unknown", () => {
+    expect(resolveEventConversationId(
+      { run_id: 99, parent_run_id: null },
+      {},
+      3,
+    )).toBe(3);
+  });
+
+  it("keeps parallel conversations apart", () => {
+    const map = { 10: 7, 20: 8 };
+    expect(resolveEventConversationId({ run_id: 10, parent_run_id: null }, map, null)).toBe(7);
+    expect(resolveEventConversationId({ run_id: 20, parent_run_id: null }, map, null)).toBe(8);
   });
 });

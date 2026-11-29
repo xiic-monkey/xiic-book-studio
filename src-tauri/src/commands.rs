@@ -10,7 +10,7 @@ use crate::{
         Chapter, ChapterGateReport, ChapterGateRequest, ChapterPlan, ChapterSplitPlan,
         ChapterSplitPlanRequest, ChapterUpdate, ClearChapterHistoryRequest,
         ConfirmCurrentPlanRequest, ConfirmStoryBibleRequest, ConfirmStoryBibleReviewRequest,
-        ContinuityReport, ContinuityReviewRequest, CreateChapterFromPlanRequest,
+        ContinuityReport, ContinuityReviewRequest, Conversation, CreateChapterFromPlanRequest,
         CurrentPlanConfirmationResult, DecideActionProposalRequest, DecideAdoptionProposalsRequest,
         DeleteArtifactRequest, DeleteChapterPlanRequest, DeleteCanonEntryRequest,
         DerivedIndexJob, Foreshadowing, HistoryCleanupResult, ImportReferenceTextRequest,
@@ -520,6 +520,44 @@ pub async fn start_orchestrator_turn(
     input: OrchestratorTurnRequest,
 ) -> AppResult<OrchestratorTurnResponse> {
     gateway.start_orchestrator_turn(input).await
+}
+
+// ---------- 会话（多会话并行） ----------
+
+#[tauri::command]
+pub fn list_conversations(
+    gateway: State<'_, ApplicationGateway>,
+    project_id: i64,
+) -> AppResult<Vec<Conversation>> {
+    gateway.list_conversations(project_id)
+}
+
+#[tauri::command]
+pub fn create_conversation(
+    gateway: State<'_, ApplicationGateway>,
+    project_id: i64,
+    title: Option<String>,
+) -> AppResult<Conversation> {
+    gateway.create_conversation(project_id, title)
+}
+
+#[tauri::command]
+pub fn rename_conversation(
+    gateway: State<'_, ApplicationGateway>,
+    project_id: i64,
+    conversation_id: i64,
+    title: String,
+) -> AppResult<Conversation> {
+    gateway.rename_conversation(project_id, conversation_id, title)
+}
+
+#[tauri::command]
+pub fn delete_conversation(
+    gateway: State<'_, ApplicationGateway>,
+    project_id: i64,
+    conversation_id: i64,
+) -> AppResult<()> {
+    gateway.delete_conversation(project_id, conversation_id)
 }
 
 #[tauri::command]

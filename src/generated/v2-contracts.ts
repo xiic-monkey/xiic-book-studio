@@ -17,13 +17,19 @@ export type ChapterPlan = { id: number, project_id: number, chapter_no: number, 
 
 export type Artifact = { id: number, project_id: number, chapter_id: number | null, stage: string, title: string, content: string, version: number, status: string, parent_artifact_id: number | null, created_at: string, };
 
-export type WorkflowRun = { id: number, project_id: number, chapter_id: number | null, stage: string, input: string, output: string, status: string, error: string | null, elapsed_ms: number, created_at: string, parent_run_id: number | null, agent_key: string | null, run_kind: string, task_title: string | null, };
+export type WorkflowRun = { id: number, project_id: number, chapter_id: number | null, stage: string, input: string, output: string, status: string, error: string | null, elapsed_ms: number, created_at: string, parent_run_id: number | null, agent_key: string | null, run_kind: string, task_title: string | null, 
+/**
+ * 所属会话（多会话并行时区分不同对话线程）。
+ */
+conversation_id: number | null, };
 
-export type WorkflowRunSummary = { id: number, project_id: number, chapter_id: number | null, stage: string, status: string, error: string | null, elapsed_ms: number, output_chars: number, created_at: string, parent_run_id: number | null, agent_key: string | null, run_kind: string, task_title: string | null, };
+export type WorkflowRunSummary = { id: number, project_id: number, chapter_id: number | null, stage: string, status: string, error: string | null, elapsed_ms: number, output_chars: number, created_at: string, parent_run_id: number | null, agent_key: string | null, run_kind: string, task_title: string | null, conversation_id: number | null, };
 
 export type Approval = { id: number, project_id: number, chapter_id: number | null, stage: string, artifact_id: number, note: string, created_at: string, };
 
-export type Message = { id: number, project_id: number, chapter_id: number | null, role: string, content: string, created_at: string, };
+export type Message = { id: number, project_id: number, chapter_id: number | null, conversation_id: number | null, role: string, content: string, created_at: string, };
+
+export type Conversation = { id: number, project_id: number, title: string, created_at: string, updated_at: string, };
 
 export type StoryThread = { id: number, project_id: number, thread_key: string, label: string, kind: string, status: string, current_cost: string | null, last_seen_chapter_no: number | null, last_artifact_id: number | null, notes: string, created_at: string, updated_at: string, };
 
@@ -97,7 +103,11 @@ export type ProviderCapabilities = { provider_base_url: string, configured_proto
 
 export type OrchestratorTask = { task_type: string, title: string, instruction: string, depends_on: Array<number>, source_artifact_id: number | null, chapter_id: number | null, story_architect_mode: string | null, };
 
-export type OrchestratorTurnRequest = { project_id: number, chapter_id: number | null, message: string, stage: string | null, source_artifact_id: number | null, story_architect_mode: string | null, reference_selection: ReferenceSelection | null, };
+export type OrchestratorTurnRequest = { project_id: number, chapter_id: number | null, message: string, stage: string | null, source_artifact_id: number | null, story_architect_mode: string | null, reference_selection: ReferenceSelection | null, 
+/**
+ * 消息归属的会话；为空时落到该书的默认会话。
+ */
+conversation_id: number | null, };
 
 export type OrchestratorTurnResponse = { kind: string, answer: string | null, parent_run: WorkflowRun | null, tasks: Array<WorkflowRun>, };
 
@@ -105,7 +115,11 @@ export type AgentRunSummary = { run: WorkflowRun, artifact: Artifact | null, pre
 
 export type RunEvent = { run_id: number, project_id: number, chapter_id: number | null, stage: string, sequence: number, kind: "completed" | "failed" | "cancelled" | "started" | "output_delta" | "output_reset" | "thinking_start" | "thinking_delta" | "thinking_end" | "cancellation_requested" | "proposal_warning" | "plan_updated" | "tool_started" | "tool_completed", delta: string, status: string, error: string | null, tool_key: string | null, tool_invocation_id: number | null, elapsed_ms: number | null, created_at: string, parent_run_id: number | null, agent_key: string | null, agent_role: string | null, task_title: string | null, };
 
-export type ActiveAgentRun = { id: number, project_id: number, chapter_id: number | null, stage: string, output: string, status: string, error: string | null, elapsed_ms: number, created_at: string, parent_run_id: number | null, run_kind: string, task_title: string | null, };
+export type ActiveAgentRun = { id: number, project_id: number, chapter_id: number | null, stage: string, output: string, status: string, error: string | null, elapsed_ms: number, created_at: string, parent_run_id: number | null, run_kind: string, task_title: string | null, 
+/**
+ * 所属会话（多会话并行时区分不同对话线程）。
+ */
+conversation_id: number | null, };
 
 export type ArtifactSummary = { id: number, project_id: number, chapter_id: number | null, stage: string, title: string, version: number, status: string, parent_artifact_id: number | null, created_at: string, char_count: number, };
 
@@ -119,6 +133,10 @@ export const V2_COMMANDS = {
   previewAgentRun: "preview_agent_run",
   startAgentRun: "start_agent_run",
   startOrchestratorTurn: "start_orchestrator_turn",
+  listConversations: "list_conversations",
+  createConversation: "create_conversation",
+  renameConversation: "rename_conversation",
+  deleteConversation: "delete_conversation",
   startStoryArchitectRun: "start_story_architect_run",
   startRevisionRun: "start_revision_run",
   cancelAgentRun: "cancel_agent_run",

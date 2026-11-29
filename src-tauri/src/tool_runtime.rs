@@ -178,6 +178,8 @@ pub async fn prepare_tools(
             context.run_id,
             plan_calls(
                 context.state,
+                context.project_id,
+                context.run_id,
                 &settings,
                 &api_key,
                 &context.agent.system_prompt,
@@ -485,8 +487,39 @@ fn compact_tool_text(value: &str) -> String {
     }
 }
 
+/// 规划失败重试时向时间线播报原因。
+///
+/// 上游「连上了但不返回」时，重试窗口可能有几分钟。不播报的话界面只剩一句
+/// 「正在思考」，既看不到进展也看不到失败原因。
+fn emit_planning_retry(
+    state: &AppState,
+    project_id: i64,
+    run_id: Option<i64>,
+    attempt: usize,
+    reason: &str,
+) {
+    let Some(run_id) = run_id else {
+        return;
+    };
+    let _ = state.insert_run_event(
+        run_id,
+        project_id,
+        None,
+        "thinking_delta",
+        &format!(
+            "模型未在超时窗口内响应，正在进行第 {} 次重试：{}",
+            attempt + 1,
+            reason
+        ),
+        "thinking",
+        None,
+    );
+}
+
 async fn plan_calls(
     state: &AppState,
+    project_id: i64,
+    run_id: Option<i64>,
     settings: &crate::models::AiSettings,
     api_key: &str,
     system_prompt: &str,
@@ -508,10 +541,20 @@ async fn plan_calls(
             Ok((calls, "structured".to_string(), narrative))
         }
         ToolProtocol::Native => {
-            ai::plan_tool_calls_native(settings, api_key, system_prompt, task_prompt, definitions)
-                .await
-                .map(|(calls, narrative)| (calls, "native".to_string(), narrative))
-                .map_err(|error| AppError::Validation(error.to_string()))
+            let mut on_retry = |attempt: usize, reason: &str| {
+                emit_planning_retry(state, project_id, run_id, attempt, reason);
+            };
+            ai::plan_tool_calls_native(
+                settings,
+                api_key,
+                system_prompt,
+                task_prompt,
+                definitions,
+                &mut on_retry,
+            )
+            .await
+            .map(|(calls, narrative)| (calls, "native".to_string(), narrative))
+            .map_err(|error| AppError::Validation(error.to_string()))
         }
         ToolProtocol::Auto if matches!(detected, Some(ToolProtocol::Structured)) => {
             let (calls, narrative) = ai::plan_tool_calls_structured(
@@ -524,41 +567,54 @@ async fn plan_calls(
             .await?;
             Ok((calls, "structured".to_string(), narrative))
         }
-        ToolProtocol::Auto => match ai::plan_tool_calls_native(
-            settings,
-            api_key,
-            system_prompt,
-            task_prompt,
-            definitions,
-        )
-        .await
-        {
-            Ok((calls, narrative)) => {
-                state.record_provider_tool_protocol(
-                    &settings.base_url,
-                    Some(ToolProtocol::Native),
-                    None,
-                )?;
-                Ok((calls, "native".to_string(), narrative))
+        ToolProtocol::Auto => {
+            let mut on_retry = |attempt: usize, reason: &str| {
+                emit_planning_retry(state, project_id, run_id, attempt, reason);
+            };
+            match ai::plan_tool_calls_native(
+                settings,
+                api_key,
+                system_prompt,
+                task_prompt,
+                definitions,
+                &mut on_retry,
+            )
+            .await
+            {
+                Ok((calls, narrative)) => {
+                    state.record_provider_tool_protocol(
+                        &settings.base_url,
+                        Some(ToolProtocol::Native),
+                        None,
+                    )?;
+                    Ok((calls, "native".to_string(), narrative))
+                }
+                Err(ai::ToolPlanningError::Unsupported(message)) => {
+                    state.record_provider_tool_protocol(
+                        &settings.base_url,
+                        Some(ToolProtocol::Structured),
+                        Some(&message),
+                    )?;
+                    emit_planning_retry(
+                        state,
+                        project_id,
+                        run_id,
+                        0,
+                        &format!("供应商不支持原生工具调用，改用结构化协议：{message}"),
+                    );
+                    let (calls, narrative) = ai::plan_tool_calls_structured(
+                        settings,
+                        api_key,
+                        system_prompt,
+                        task_prompt,
+                        definitions,
+                    )
+                    .await?;
+                    Ok((calls, "structured".to_string(), narrative))
+                }
+                Err(ai::ToolPlanningError::Other(error)) => Err(error),
             }
-            Err(ai::ToolPlanningError::Unsupported(message)) => {
-                state.record_provider_tool_protocol(
-                    &settings.base_url,
-                    Some(ToolProtocol::Structured),
-                    Some(&message),
-                )?;
-                let (calls, narrative) = ai::plan_tool_calls_structured(
-                    settings,
-                    api_key,
-                    system_prompt,
-                    task_prompt,
-                    definitions,
-                )
-                .await?;
-                Ok((calls, "structured".to_string(), narrative))
-            }
-            Err(ai::ToolPlanningError::Other(error)) => Err(error),
-        },
+        }
     }
 }
 

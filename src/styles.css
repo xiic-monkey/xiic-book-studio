@@ -1088,6 +1088,22 @@ input:focus, textarea:focus, select:focus {
   color: var(--danger);
 }
 
+/* 卡点提示：动作被拦下（上一条还在跑 / 还没打开书 / 操作占用中）。
+   必须与成功回执区分开，用红色让用户立刻发现「这一步没发出去」。 */
+.status.warn {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.status-banner.warn {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger);
+  font-weight: 500;
+}
+
 /* 关闭按钮：浮层提示必须能手动收起，否则会一直压在右侧 Agent 工作区上。 */
 .status-close {
   flex: 0 0 auto;
@@ -2277,6 +2293,17 @@ input:focus, textarea:focus, select:focus {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+/* 头部操作区：标题在左，按钮成组靠右。
+   按钮若作为 header 的平级子元素，会被 space-between 平均拉开。 */
+.library-header-actions {
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
+.library-header-actions:empty {
+  display: none;
 }
 
 .knowledge-card > summary {
@@ -3601,6 +3628,22 @@ input:focus, textarea:focus, select:focus {
 
 .project-delete-confirmation {
   width: min(420px, calc(100vw - 32px));
+}
+
+.confirm-dialog {
+  width: min(420px, calc(100vw - 32px));
+}
+
+.confirm-dialog-message {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-primary);
+}
+
+.confirm-dialog-detail {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-secondary);
 }
 
 .project-delete-warning {
@@ -5408,33 +5451,142 @@ input:focus, textarea:focus, select:focus {
   background: var(--bg-secondary);
 }
 
-.assistant-workspace-actions {
-  display: inline-flex;
+/* ========== 多会话并行：会话标签栏 ========== */
+
+.assistant-conversation-tabs {
+  display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-primary);
+  overflow-x: auto;
+  scrollbar-width: thin;
 }
 
-.assistant-stop-run {
+.assistant-conversation-tab {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  max-width: 168px;
+  /* 全局 button 规则带 min-height:32px，标签内按钮必须显式归零，
+     否则标题和关闭按钮会顶出 28px 的标签边界。 */
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  overflow: hidden;
+  /* 与 .artifact-tab 同一套标签语言：未选中无边框无底色，选中才给填充，
+     不再用「灰底+深灰描边」冒充选中态。 */
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+/* 悬停底色放在整个标签上，内层按钮保持透明，避免圆角标签里出现方块底。 */
+.assistant-conversation-tab:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.assistant-conversation-tab.is-active {
+  border-color: var(--border);
+  background: var(--bg-active);
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.assistant-conversation-tab > button:first-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  padding: 0 2px 0 9px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.assistant-conversation-tab > button:first-child:hover {
+  background: transparent;
+}
+
+.assistant-conversation-tab-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.assistant-conversation-close {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
+  flex: 0 0 auto;
+  width: 18px;
+  min-width: 18px;
+  height: 18px;
+  min-height: 0;
+  margin-right: 4px;
   padding: 0;
-  border: 1px solid var(--danger-border);
-  border-radius: 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.45;
+  cursor: pointer;
+}
+
+.assistant-conversation-close:hover {
+  background: var(--bg-hover);
   color: var(--danger);
-  background: var(--danger-bg);
+  opacity: 1;
 }
 
-.assistant-stop-run:hover:not(:disabled) {
-  border-color: #c98787;
-  background: var(--danger-bg);
+.assistant-conversation-add {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  /* 新建会话与标签同高同圆角，但常态不画边框：虚线边框会让人误以为是拖放占位。 */
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
 }
 
-.assistant-stop-run:disabled {
+.assistant-conversation-add:hover {
+  border-color: var(--border);
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+/* 停止按钮复用发送按钮的位置与尺寸（和 ZCode 一致，运行中就地替换发送按钮），
+   只用配色区分「发送」与「停止」，避免运行状态切换时按钮宽度跳动。 */
+.assistant-stop-button {
+  min-width: 68px;
+  color: var(--bg-primary);
+  background: var(--danger);
+}
+
+.assistant-stop-button:hover:not(:disabled) {
+  background: var(--danger-strong);
+}
+
+.assistant-stop-button:disabled {
   cursor: wait;
-  opacity: 0.65;
+  opacity: 0.7;
 }
 
 .assistant-chat-feed {
@@ -7255,6 +7407,14 @@ input:focus, textarea:focus, select:focus {
 .assistant-tl-row:hover .assistant-tl-stop-action,
 .assistant-tl-secondary-action:focus-visible,
 .assistant-tl-stop-action:focus-visible {
+  opacity: 1;
+}
+
+/* 运行中的子任务：操作按钮常驻。
+   子 Agent 等模型响应时可能几分钟没有任何新事件，这时用户必须能随时
+   「单独查看」或「停止」，hover 才显现等于把入口藏起来了。 */
+.assistant-tl-subagent.is-running .assistant-tl-secondary-action,
+.assistant-tl-subagent.is-running .assistant-tl-stop-action {
   opacity: 1;
 }
 

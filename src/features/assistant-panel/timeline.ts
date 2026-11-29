@@ -61,6 +61,12 @@ const TERMINAL_KINDS = ["completed", "failed", "cancelled"];
 /** 落库的终态播报（父 run 的最终答复）状态：这些文本同时已作为 assistant 消息呈现，不再入时间线。 */
 const TERMINAL_OUTPUT_STATUSES = ["success", "completed", "failed", "cancelled"];
 
+/** 终态事件 -> 运行状态。编排运行的终态事件同时决定计划卡的收尾方式。 */
+function terminalRunStatus(kind: string): string {
+  if (kind === "completed") return "success";
+  return kind;
+}
+
 /**
  * 编排事件按 kind 白名单入时间线（过去整条被丢弃，用户只能看到"卡住"）：
  * - 终态 output_delta 不渲染：该文本已由 insert_message 落库为 assistant 消息，渲染会重复。
@@ -141,6 +147,25 @@ export function planProgressLabel(tasks: AssistantPlanTask[]): string {
   return broken > 0 ? `${base} · ${broken} 异常` : base;
 }
 
+/**
+ * 计划任务的收尾：编排运行已经终止，任务就不可能还停在进行中。
+ *
+ * 运行被中止（应用重启、取消、编排器报错）时后端来不及发最后一份计划快照，
+ * 计划卡会永远显示"执行中"。这里按运行的终态把未落终态的任务补齐：
+ * 进行中的按终态收尾，没开始的算跳过。
+ */
+export function settlePlanTasks(
+  tasks: AssistantPlanTask[],
+  runStatus: string,
+): AssistantPlanTask[] {
+  const settled = runStatus === "cancelled" ? "cancelled" : runStatus === "success" ? "success" : "failed";
+  return tasks.map((task) => {
+    if (task.status === "running") return { ...task, status: settled };
+    if (task.status === "pending") return { ...task, status: "skipped" };
+    return task;
+  });
+}
+
 /** 运行状态标签：面板头部与子任务行共用。 */
 export function runStatusLabel(status: string) {
   if (status === "success") return "已完成";
@@ -150,11 +175,66 @@ export function runStatusLabel(status: string) {
   return status;
 }
 
-/** 子 run 的执行状态：事件流最后一条即最新状态（没有事件时视为刚开始）。 */
-export function childRunState(events: RunEvent[]): { status: string; running: boolean; statusLabel: string } {
-  const status = events[events.length - 1]?.status ?? "running";
-  const running = !["success", "failed", "cancelled"].includes(status);
+export function isTerminalRunStatus(status: string | undefined): boolean {
+  return status === "success" || status === "failed" || status === "cancelled";
+}
+
+/**
+ * 子 run 的执行状态：事件流最后一条即最新状态（没有事件时视为刚开始）。
+ * run 表与事件流任一给出终态即视为结束，避免历史数据缺终态事件时界面一直停在"思考中"。
+ */
+export function childRunState(events: RunEvent[], runStatus?: string): { status: string; running: boolean; statusLabel: string } {
+  const eventStatus = events[events.length - 1]?.status ?? "running";
+  const status = [runStatus, eventStatus].find(isTerminalRunStatus) ?? eventStatus;
+  const running = !isTerminalRunStatus(status);
   return { status, running, statusLabel: runStatusLabel(status) };
+}
+
+/**
+ * 子任务静默判定阈值。
+ *
+ * 子 Agent 的模型请求在返回前不会产生任何事件，超过这个时长没有新事件，
+ * 就该告诉用户「它在等模型」而不是继续显示笼统的「执行中」——否则一次
+ * 上游超时看起来就像界面卡死。
+ */
+export const SUBAGENT_SILENCE_THRESHOLD_MS = 45_000;
+
+/** 子任务最后一次事件距今的毫秒数。没有事件时按 0 计（刚开始）。 */
+export function childRunSilenceMs(events: RunEvent[], now: number): number {
+  let latest: number | undefined;
+  for (const event of events) {
+    const at = timestampMs(event);
+    if (at == null) continue;
+    if (latest == null || at > latest) latest = at;
+  }
+  if (latest == null) return 0;
+  return Math.max(0, now - latest);
+}
+
+/** 子任务的状态标签：静默过久时明确说明它在等模型响应。 */
+export function childRunStatusLabel(
+  events: RunEvent[],
+  now: number,
+  runStatus?: string,
+): { statusLabel: string; waitingForModel: boolean } {
+  const state = childRunState(events, runStatus);
+  if (!state.running) return { statusLabel: state.statusLabel, waitingForModel: false };
+  const silence = childRunSilenceMs(events, now);
+  if (silence < SUBAGENT_SILENCE_THRESHOLD_MS) {
+    return { statusLabel: state.statusLabel, waitingForModel: false };
+  }
+  return {
+    statusLabel: `等待模型响应 · 已等待 ${formatWaitSeconds(silence)}`,
+    waitingForModel: true,
+  };
+}
+
+/** 等待时长文案：秒级起步，超过一分钟按分秒显示。 */
+function formatWaitSeconds(milliseconds: number): string {
+  const seconds = Math.floor(milliseconds / 1000);
+  if (seconds < 60) return `${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes} 分 ${seconds % 60} 秒`;
 }
 
 /** 委托运行的收尾语折叠成一行短状态，正文留在子任务详情里。 */
@@ -219,6 +299,24 @@ export function buildAssistantTimeline(events: RunEvent[]): AssistantTimelineIte
         sequence: event.sequence,
         order: assistantEventOrder(event),
       });
+      continue;
+    }
+
+    // 运行终态：失败/取消/完成时不会再有 thinking_end，必须在这里封口，
+    // 否则思考行会一直停在"正在思考"并把计时器一直往上加。放在编排事件之前，
+    // 因为编排层的终态事件同样会被短路成"只消费不渲染"。
+    if (event.kind === "failed" || event.kind === "cancelled" || event.kind === "completed") {
+      const endedAtMs = timestampMs(event);
+      for (const round of openThinking.get(event.run_id) ?? []) {
+        if (!round.active) continue;
+        round.active = false;
+        round.endedAtMs = endedAtMs;
+      }
+      openThinking.delete(event.run_id);
+      for (const tool of openTools.get(event.run_id)?.values() ?? []) {
+        if (tool.status === "running") tool.status = event.kind === "completed" ? "success" : "failed";
+      }
+      openTools.delete(event.run_id);
       continue;
     }
 

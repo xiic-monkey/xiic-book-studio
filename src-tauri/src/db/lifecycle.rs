@@ -538,6 +538,69 @@ fn recover_stale_workflow_runs(state: &AppState) -> AppResult<()> {
              WHERE status IN ('streaming', 'running', 'cancellation_requested')",
             [],
         )?;
+
+        // 子任务状态取自事件流最后一条：只改 run 表会让界面继续停在"思考中"，
+        // 点停止又会被后端以"非运行中"拒绝。统一补齐缺失的终态事件，覆盖本次
+        // 恢复的运行，以及旧版本只改表、没写事件留下的历史数据。
+        let mut stmt = conn.prepare(
+            "SELECT r.id, r.project_id, r.chapter_id, r.status, r.error
+             FROM workflow_runs r
+             WHERE r.status IN ('success', 'failed', 'cancelled')
+               AND NOT EXISTS (
+                   SELECT 1 FROM agent_run_events e
+                   WHERE e.run_id = r.id AND e.kind IN ('completed', 'failed', 'cancelled')
+               )",
+        )?;
+        let finished = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<(i64, i64, Option<i64>, String, Option<String>)>>>()?;
+        drop(stmt);
+
+        for (run_id, project_id, chapter_id, status, error) in finished {
+            let (kind, event_status) = match status.as_str() {
+                "success" => ("completed", "success"),
+                "cancelled" => ("cancelled", "cancelled"),
+                _ => ("failed", "failed"),
+            };
+            let message = if status == "failed" {
+                Some(
+                    error
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or_else(|| "应用重启前未完成的 Agent 运行已中止".to_string()),
+                )
+            } else {
+                None
+            };
+            let sequence: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM agent_run_events WHERE run_id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )?;
+            conn.execute(
+                "INSERT INTO agent_run_events
+                    (run_id, project_id, chapter_id, stage, sequence, kind, delta, status, error, created_at)
+                 VALUES (?1, ?2, ?3, COALESCE((SELECT stage FROM workflow_runs WHERE id = ?1), ''),
+                         ?4, ?5, '', ?6, ?7, ?8)",
+                params![
+                    run_id,
+                    project_id,
+                    chapter_id,
+                    sequence,
+                    kind,
+                    event_status,
+                    message,
+                    chrono::Utc::now().to_rfc3339()
+                ],
+            )?;
+        }
         Ok(())
     })
 }

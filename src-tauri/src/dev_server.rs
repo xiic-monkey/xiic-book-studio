@@ -466,6 +466,31 @@ async fn dispatch_command(
                 gateway.start_orchestrator_turn(input).await?,
             )?)
         }
+        "list_conversations" => {
+            let project_id = read_i64(&payload, &["project_id", "projectId"])?;
+            Ok(serde_json::to_value(gateway.list_conversations(project_id)?)?)
+        }
+        "create_conversation" => {
+            let project_id = read_i64(&payload, &["project_id", "projectId"])?;
+            let title = read_optional_string(&payload, &["title"])?;
+            Ok(serde_json::to_value(
+                gateway.create_conversation(project_id, title)?,
+            )?)
+        }
+        "rename_conversation" => {
+            let project_id = read_i64(&payload, &["project_id", "projectId"])?;
+            let conversation_id = read_i64(&payload, &["conversation_id", "conversationId"])?;
+            let title = read_string(&payload, &["title"])?;
+            Ok(serde_json::to_value(
+                gateway.rename_conversation(project_id, conversation_id, title)?,
+            )?)
+        }
+        "delete_conversation" => {
+            let project_id = read_i64(&payload, &["project_id", "projectId"])?;
+            let conversation_id = read_i64(&payload, &["conversation_id", "conversationId"])?;
+            gateway.delete_conversation(project_id, conversation_id)?;
+            Ok(Value::Null)
+        }
         "start_story_architect_run" => {
             let input: RunStoryArchitectRequest = read_required(&payload, "input")?;
             Ok(serde_json::to_value(
