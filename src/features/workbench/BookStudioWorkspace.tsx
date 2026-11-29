@@ -743,6 +743,7 @@ export function BookStudioWorkspace() {
   const runConversationRef = useRef<Record<number, number>>({});
   // 当前会话的 ref：事件回调不随会话切换重建，用 ref 才能拿到最新值。
   const activeConversationIdRef = useRef<number | null>(null);
+  const creatingConversationRef = useRef(false);
   const referenceFileInputRef = useRef<HTMLInputElement | null>(null);
   const assistantInputRef = useRef<HTMLTextAreaElement | null>(null);
   const assistantFeedRef = useRef<HTMLDivElement | null>(null);
@@ -3165,19 +3166,26 @@ export function BookStudioWorkspace() {
   // ---------- 会话操作 ----------
 
   async function createNewConversation() {
-    if (!selectedProjectId) return;
+    if (!selectedProjectId || creatingConversationRef.current) return;
+    creatingConversationRef.current = true;
     try {
-      // 不能用数量+1：删过会话后会生成重名标签，用户无法区分。
-      const nextIndex = conversations.reduce((max, item) => {
+      // 取最小可用编号，而不是最大编号+1：否则删掉「会话 1」后编号只增不减，
+      // 永远回不到 1。也不能用数量+1，那会在删除中间项后与现有标签重名。
+      const usedIndexes = new Set<number>();
+      conversations.forEach((item) => {
         const match = /^会话 (\d+)$/.exec(item.title);
-        return match ? Math.max(max, Number(match[1])) : max;
-      }, 0) + 1;
+        if (match) usedIndexes.add(Number(match[1]));
+      });
+      let nextIndex = 1;
+      while (usedIndexes.has(nextIndex)) nextIndex += 1;
       const created = await api.createConversation(selectedProjectId, `会话 ${nextIndex}`);
       setConversations((current) => [...current, created]);
       setActiveConversationId(created.id);
       showNotice("已新建会话，可并行发送消息");
     } catch (err) {
       setError(String(err));
+    } finally {
+      creatingConversationRef.current = false;
     }
   }
 

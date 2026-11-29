@@ -5460,6 +5460,9 @@ input:focus, textarea:focus, select:focus {
   padding: 6px 10px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-primary);
+  /* 侧栏是 flex 列，这里不锁定伸缩基准就会被压到 23px，
+     28px 的标签上下各切掉一截。 */
+  flex: 0 0 auto;
   overflow-x: auto;
   scrollbar-width: thin;
 }
