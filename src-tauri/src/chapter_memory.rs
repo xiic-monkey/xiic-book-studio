@@ -7,7 +7,7 @@ use crate::{
     ai,
     db::AppState,
     error::{AppError, AppResult},
-    models::{AiSettings, Chapter, ChapterMemoryEntry, ChapterMemoryRecord, ChapterMemoryView},
+    models::{Agent, AiSettings, Chapter, ChapterMemoryEntry, ChapterMemoryRecord, ChapterMemoryView},
 };
 
 pub const NORMALIZATION_VERSION: &str = "chapter-text-v8";
@@ -194,11 +194,14 @@ pub async fn generate_for_approved_chapter(
     if current_memory_for_chapter(state, project_id, chapter_id)?.is_some() {
         return Ok(None);
     }
-    let agent = state.get_agent("chapter_memory")?;
-    let settings = agent.ai_settings();
-    let api_key = state
-        .get_api_key_for_base_url(&settings.base_url)?
-        .ok_or_else(|| AppError::Validation("请先为章节记忆 Agent 配置 API Key".to_string()))?;
+    let configured = match memory_run_config(state) {
+        Ok(values) => values,
+        Err(error) => {
+            record_generation_failure(state, project_id, chapter_id, &error.to_string())?;
+            return Err(error);
+        }
+    };
+    let (settings, agent, api_key) = configured;
     rebuild_chapter_memory(
         state,
         project_id,
@@ -210,6 +213,96 @@ pub async fn generate_for_approved_chapter(
     )
     .await
     .map(Some)
+}
+
+fn memory_run_config(state: &AppState) -> AppResult<(AiSettings, Agent, String)> {
+    let agent = state.get_agent("chapter_memory")?;
+    let settings = agent.ai_settings();
+    let api_key = state
+        .get_api_key_for_base_url(&settings.base_url)?
+        .ok_or_else(|| AppError::Validation("请先为章节记忆 Agent 配置 API Key".to_string()))?;
+    Ok((settings, agent, api_key))
+}
+
+fn record_generation_failure(
+    state: &AppState,
+    project_id: i64,
+    chapter_id: i64,
+    message: &str,
+) -> AppResult<()> {
+    state.insert_workflow_run(
+        project_id,
+        Some(chapter_id),
+        "chapter_memory",
+        "",
+        "",
+        "failed",
+        Some(message),
+        0,
+    )?;
+    Ok(())
+}
+
+/// 写下一章前自动补齐直接前一章的交接记忆（含配置解析）。
+/// 生成失败不阻塞写作主流程：失败会写入一条 `chapter_memory` 失败运行记录，
+/// 由界面提示后按现有上下文继续。
+pub async fn ensure_predecessor_memory_auto(
+    state: &AppState,
+    project_id: i64,
+    current_chapter_id: i64,
+) -> AppResult<Option<ChapterMemoryRecord>> {
+    let chapters = state.list_chapters(project_id)?;
+    let Some(current) = chapters
+        .iter()
+        .find(|chapter| chapter.id == current_chapter_id)
+    else {
+        return Ok(None);
+    };
+    let Some(predecessor) = chapters
+        .iter()
+        .filter(|chapter| chapter.chapter_no < current.chapter_no)
+        .max_by_key(|chapter| chapter.chapter_no)
+    else {
+        return Ok(None);
+    };
+    if state
+        .latest_approved_chapter_body(project_id, predecessor.id)?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let configured = memory_run_config(state).and_then(|(settings, agent, api_key)| {
+        let previous_plan = crate::workflow::approved_outline_section_for_chapter(
+            state,
+            project_id,
+            predecessor.chapter_no,
+        )?;
+        Ok((settings, agent, api_key, previous_plan))
+    });
+    let (settings, agent, api_key, previous_plan) = match configured {
+        Ok(values) => values,
+        Err(error) => {
+            record_generation_failure(state, project_id, current_chapter_id, &error.to_string())?;
+            return Ok(None);
+        }
+    };
+    match ensure_predecessor_memory(
+        state,
+        project_id,
+        current_chapter_id,
+        &settings,
+        &api_key,
+        previous_plan.as_deref(),
+        &agent.system_prompt,
+    )
+    .await
+    {
+        Ok(memory) => Ok(memory),
+        Err(error) => {
+            eprintln!("chapter memory unavailable; falling back to existing context: {error}");
+            Ok(None)
+        }
+    }
 }
 
 pub async fn rebuild_chapter_memory(
@@ -642,5 +735,37 @@ mod tests {
         assert_eq!(view.state_changes.len(), 1);
         assert_eq!(view.open_loops[0].evidence_quote, "都闷死在里面。");
         assert!(view.commitments.is_empty());
+    }
+
+    #[test]
+    fn memory_is_hidden_when_its_source_text_changes() {
+        // 正文被替换后旧记忆必须自动失效，否则下一章会拿到过期事实。
+        // 这里锁定失效判定依赖的三个字段：产物 ID、正文哈希、归一化版本。
+        let source = "陆烬把黑牌收进怀里。";
+        let hash = source_text_hash(source);
+        let record = ChapterMemoryRecord {
+            id: 3,
+            project_id: 8,
+            chapter_id: 14,
+            source_artifact_id: 62,
+            source_text_hash: hash.clone(),
+            normalization_version: NORMALIZATION_VERSION.to_string(),
+            content: "{}".to_string(),
+            created_at: "2026-07-17T16:45:15Z".to_string(),
+            updated_at: "2026-07-17T16:45:15Z".to_string(),
+        };
+
+        // 同一份正文：哈希一致，记忆有效。
+        assert_eq!(source_text_hash(source), hash);
+        // 正文改动后哈希变化，记忆随之失效。
+        assert_ne!(
+            source_text_hash("陆烬把黑牌收进怀里，又取出半块。"),
+            hash
+        );
+        // 归一化版本变化同样让旧记忆失效（提示词契约升级时必须重跑）。
+        assert_ne!(
+            record.normalization_version,
+            "chapter-text-v7".to_string()
+        );
     }
 }

@@ -704,42 +704,13 @@ async fn run_agent_step_impl(
         && matches!(input.stage, Stage::Draft | Stage::Review | Stage::Revision)
     {
         if let Some(chapter_id) = input.chapter_id {
-            if let Some((predecessor_id, predecessor_no)) =
-                direct_predecessor_chapter(state, input.project_id, chapter_id)?
-            {
-                if state
-                    .latest_approved_chapter_body(input.project_id, predecessor_id)?
-                    .is_some()
-                {
-                    let memory_settings = state.get_ai_settings_for_agent("chapter_memory")?;
-                    let memory_agent = state.get_agent("chapter_memory")?;
-                    let memory_api_key = state
-                        .get_api_key_for_base_url(&memory_settings.base_url)?
-                        .ok_or_else(|| {
-                            AppError::Validation("请先为章节记忆 Agent 配置 API Key".to_string())
-                        })?;
-                    let previous_plan = approved_outline_section_for_chapter(
-                        state,
-                        input.project_id,
-                        predecessor_no,
-                    )?;
-                    if let Err(error) = chapter_memory::ensure_predecessor_memory(
-                        state,
-                        input.project_id,
-                        chapter_id,
-                        &memory_settings,
-                        &memory_api_key,
-                        previous_plan.as_deref(),
-                        &memory_agent.system_prompt,
-                    )
-                    .await
-                    {
-                        eprintln!(
-                            "chapter memory unavailable; falling back to existing context: {error}"
-                        );
-                    }
-                }
-            }
+            // 失败不阻塞写作：ensure_predecessor_memory_auto 记录失败运行供界面提示。
+            let _ = chapter_memory::ensure_predecessor_memory_auto(
+                state,
+                input.project_id,
+                chapter_id,
+            )
+            .await;
         }
     }
     if prepared_context.is_none()
@@ -3194,25 +3165,6 @@ fn outline_task_for_prompt(state: &AppState, project_id: i64) -> AppResult<Strin
     }
 }
 
-fn direct_predecessor_chapter(
-    state: &AppState,
-    project_id: i64,
-    current_chapter_id: i64,
-) -> AppResult<Option<(i64, i64)>> {
-    let chapters = state.list_chapters(project_id)?;
-    let Some(current) = chapters
-        .iter()
-        .find(|chapter| chapter.id == current_chapter_id)
-    else {
-        return Ok(None);
-    };
-    Ok(chapters
-        .iter()
-        .filter(|chapter| chapter.chapter_no < current.chapter_no)
-        .max_by_key(|chapter| chapter.chapter_no)
-        .map(|chapter| (chapter.id, chapter.chapter_no)))
-}
-
 fn append_split_plan_context(
     state: &AppState,
     project_id: i64,
@@ -4471,7 +4423,7 @@ fn head_excerpt(text: &str, max_chars: usize) -> String {
         .to_string()
 }
 
-fn approved_outline_section_for_chapter(
+pub(crate) fn approved_outline_section_for_chapter(
     state: &AppState,
     project_id: i64,
     chapter_no: i64,

@@ -4,6 +4,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::{
+    chapter_memory,
     db::AppState,
     error::{AppError, AppResult},
     genre_skill,
@@ -1711,6 +1712,21 @@ async fn prepare_context(
     };
     let project = state.get_project(request.project_id)?;
     let skills = genre_skill::load_stage_skills(state, &project, &request.stage, &agent.allowed_skill_keys)?;
+    if let Some(chapter_id) = request.chapter_id {
+        if matches!(request.stage, Stage::Draft | Stage::Review | Stage::Revision)
+            && agent.has_tool(crate::agent_tools::CHAPTER_MEMORY)
+            && chapter_memory::is_enabled()
+        {
+            // 预置上下文会把交接记忆冻结进 prompt，所以必须在构建前补齐前一章记忆。
+            // 失败不阻塞预览或运行：失败运行记录会出现在界面提示里。
+            let _ = chapter_memory::ensure_predecessor_memory_auto(
+                state,
+                request.project_id,
+                chapter_id,
+            )
+            .await;
+        }
+    }
     let fingerprint = context_fingerprint(state, request, &agent, source.as_ref(), &project, &skills)?;
     let mut prompt = workflow::build_prompt_for_agent_with_skills(
         state,
