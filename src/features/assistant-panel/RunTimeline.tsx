@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
-import type { ActionProposal, AgentRunSummary, RunEvent, ToolInvocation } from "../../types";
+import type { ActionProposal, AgentRunSummary, Artifact, RunEvent, ToolInvocation } from "../../types";
 import {
   AssistantNarrationRow,
   AssistantPlanRow,
@@ -43,10 +43,8 @@ type RunTimelineProps = {
   onApplyProposal?: (proposal: ActionProposal) => void;
   onRejectProposal?: (proposal: ActionProposal) => void;
   actionBusy?: boolean;
-  lastOutputItemId?: string | null;
-  liveOutputItemId?: string | null;
-  onOpenCandidate?: () => void;
-  candidateLabel?: string;
+  streamingRunId?: number | null;
+  onOpenArtifact?: (artifact: Artifact) => void;
 };
 
 function toolSections(invocation: ToolInvocation | undefined) {
@@ -61,7 +59,14 @@ function toolSections(invocation: ToolInvocation | undefined) {
 }
 
 type Props = Pick<RunTimelineProps, "summaries" | "onRequestPayloads" | "childItems" | "childEvents"
-  | "onOpenChild" | "onCancelChild" | "cancellingChildRunIds" | "onApplyProposal" | "onRejectProposal" | "actionBusy">;
+  | "onOpenChild" | "onCancelChild" | "cancellingChildRunIds" | "onApplyProposal" | "onRejectProposal" | "actionBusy"
+  | "streamingRunId" | "onOpenArtifact">;
+
+function completedArtifact(summary: AgentRunSummary | undefined) {
+  const artifact = summary?.artifact;
+  return summary?.run.status === "success" && artifact?.chapter_id != null
+    && ["draft", "revision", "review"].includes(artifact.stage) ? artifact : null;
+}
 
 function ToolRow({
   tool,
@@ -117,7 +122,7 @@ function useNowTick(active: boolean) {
 function TimelineRows({ items, isMainRun, ...props }: {
   items: AssistantFeedItem[];
   isMainRun: boolean;
-} & Props & Pick<RunTimelineProps, "lastOutputItemId" | "liveOutputItemId" | "onOpenCandidate" | "candidateLabel">) {
+} & Props) {
   const [childOverrides, setChildOverrides] = useState<Record<number, boolean>>({});
   const { summaries, onRequestPayloads } = props;
   // 只要这一层里有运行中的子任务，就启动静默计时。
@@ -187,6 +192,7 @@ function TimelineRows({ items, isMainRun, ...props }: {
         const { statusLabel } = childRunStatusLabel(childEvents, now, runStatus);
         const children = props.childItems?.[item.runId] ?? [];
         const expanded = childOverrides[item.runId] ?? state.running;
+        const artifact = completedArtifact(summaries[item.runId]);
         return (
           <AssistantSubagentRow
             key={item.id}
@@ -196,6 +202,7 @@ function TimelineRows({ items, isMainRun, ...props }: {
             expanded={expanded}
             onToggle={() => setChildOverrides((current) => ({ ...current, [item.runId]: !expanded }))}
             onOpen={() => props.onOpenChild?.(item.runId)}
+            onOpenArtifact={artifact && props.onOpenArtifact ? () => props.onOpenArtifact?.(artifact) : undefined}
             onCancel={state.running ? () => props.onCancelChild?.(item.runId) : undefined}
             cancelling={(props.cancellingChildRunIds ?? []).includes(item.runId)}
             busy={props.actionBusy ?? false}
@@ -214,6 +221,8 @@ function TimelineRows({ items, isMainRun, ...props }: {
                 onApplyProposal={props.onApplyProposal}
                 onRejectProposal={props.onRejectProposal}
                 actionBusy={props.actionBusy}
+                streamingRunId={props.streamingRunId}
+                onOpenArtifact={props.onOpenArtifact}
               />
             )}
           </AssistantSubagentRow>
@@ -221,8 +230,21 @@ function TimelineRows({ items, isMainRun, ...props }: {
       }
       case "output": {
         const text = compactAssistantOutput(item.content);
-        if (!isMainRun) return <ChildOutputBlock key={item.id} content={text} />;
-        const isLiveOutput = item.id === props.liveOutputItemId;
+        const runId = "runId" in item ? item.runId : null;
+        const artifact = runId == null ? null : completedArtifact(summaries[runId]);
+        const artifactLink = artifact && props.onOpenArtifact && (
+          <button type="button" className="assistant-output-link" onClick={() => props.onOpenArtifact?.(artifact)}>
+            打开本次产物 <ChevronRight size={12} />
+          </button>
+        );
+        // 单智能体的每一步产物（整章候选稿等）折叠显示，正文留在工作区。
+        if (!isMainRun || ("folded" in item && item.folded)) return (
+          <div key={item.id}>
+            <ChildOutputBlock content={text} />
+            {artifactLink}
+          </div>
+        );
+        const isLiveOutput = runId != null && runId === props.streamingRunId;
         return (
           <article
             className={`assistant-message assistant-message-agent${isLiveOutput ? " assistant-output-live" : ""}`}
@@ -231,12 +253,7 @@ function TimelineRows({ items, isMainRun, ...props }: {
             <div className="assistant-message-body">
               {/* 对齐原生 harness：正文全文直出，不做"查看全文"折叠。 */}
               <p>{text}</p>
-              {!isLiveOutput && item.id === props.lastOutputItemId && props.onOpenCandidate && (
-                <button type="button" className="assistant-output-link" onClick={props.onOpenCandidate}>
-                  {props.candidateLabel ?? "打开候选稿"}
-                  <ChevronRight size={12} />
-                </button>
-              )}
+              {!isLiveOutput && artifactLink}
             </div>
           </article>
         );

@@ -43,7 +43,7 @@ export type AssistantTimelineItem =
   | { kind: "thinking"; id: string; runId: number; content: string; active: boolean; startedAtMs?: number; endedAtMs?: number | null; sequence: number; order: number }
   | AssistantToolItem
   | { kind: "tool_group"; id: string; runId: number; counts: AssistantToolGroupCounts[]; tools: AssistantToolItem[]; sequence: number; order: number }
-  | { kind: "output"; id: string; runId: number; content: string; sequence: number; order: number }
+  | { kind: "output"; id: string; runId: number; content: string; folded?: boolean; sequence: number; order: number }
   | { kind: "narration"; id: string; runId: number; content: string; tone: "info" | "warning"; sequence: number; order: number }
   | { kind: "plan"; id: string; runId: number; tasks: AssistantPlanTask[]; sequence: number; order: number }
   | { kind: "subagent"; id: string; runId: number; title: string; agentKey?: string | null; status: string; startedAtMs?: number; sequence: number; order: number }
@@ -60,6 +60,27 @@ export type AssistantFeedItem = AssistantTimelineItem | AssistantChatItem;
 const TERMINAL_KINDS = ["completed", "failed", "cancelled"];
 /** 落库的终态播报（父 run 的最终答复）状态：这些文本同时已作为 assistant 消息呈现，不再入时间线。 */
 const TERMINAL_OUTPUT_STATUSES = ["success", "completed", "failed", "cancelled"];
+
+/**
+ * 单智能体这一步在扮演什么角色。
+ *
+ * 单智能体模式下每一步都是一个独立 run，但它是同一个人在做事：
+ * 面板里不画成子 Agent 任务行，只用一行说明它此刻扮演的角色。
+ */
+const SOLO_ROLE_LABELS: Record<string, string> = {
+  draft: "章节写作",
+  review: "试读",
+  revision: "章节修订",
+  setting: "世界观",
+  outline: "阶段大纲",
+  characters: "角色资料",
+};
+
+export function soloStepLabel(event: RunEvent) {
+  const role = SOLO_ROLE_LABELS[event.stage] ?? "执行";
+  const title = event.task_title?.trim();
+  return title ? `以「${role}」角色执行：${title}` : `以「${role}」角色执行`;
+}
 
 /** 终态事件 -> 运行状态。编排运行的终态事件同时决定计划卡的收尾方式。 */
 function terminalRunStatus(kind: string): string {
@@ -290,6 +311,19 @@ export function buildAssistantTimeline(events: RunEvent[]): AssistantTimelineIte
 
   for (const event of sorted) {
     if (event.parent_run_id && event.kind === "started") {
+      // 单智能体的每一步都是它自己：写成流里的一行说明，不画成另一个 Agent 的任务行。
+      if (event.agent_key === "solo") {
+        items.push({
+          kind: "narration",
+          id: `solo-step-${event.run_id}`,
+          runId: event.run_id,
+          content: soloStepLabel(event),
+          tone: "info",
+          sequence: event.sequence,
+          order: assistantEventOrder(event),
+        });
+        continue;
+      }
       items.push({
         kind: "subagent",
         id: `subagent-${event.run_id}`,
@@ -437,6 +471,8 @@ export function buildAssistantTimeline(events: RunEvent[]): AssistantTimelineIte
     }
     if (event.kind === "output_delta" && event.delta) {
       const previous = lastOutput.get(event.run_id);
+      // 子 run 的正文（整章候选稿等）在主时间线里折叠：聊天栏放不下，也不该整篇糊在对话里。
+      const folded = event.parent_run_id != null;
       if (previous && items[items.length - 1] === previous) {
         previous.content += event.delta;
         previous.sequence = event.sequence;
@@ -447,6 +483,7 @@ export function buildAssistantTimeline(events: RunEvent[]): AssistantTimelineIte
           id: `output-${event.run_id}-${event.sequence}`,
           runId: event.run_id,
           content: event.delta,
+          folded,
           sequence: event.sequence,
           order: assistantEventOrder(event),
         };

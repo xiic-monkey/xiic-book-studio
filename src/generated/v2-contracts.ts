@@ -29,7 +29,7 @@ export type Approval = { id: number, project_id: number, chapter_id: number | nu
 
 export type Message = { id: number, project_id: number, chapter_id: number | null, conversation_id: number | null, role: string, content: string, created_at: string, };
 
-export type Conversation = { id: number, project_id: number, title: string, created_at: string, updated_at: string, };
+export type Conversation = { id: number, project_id: number, title: string, created_at: string, updated_at: string, archived_at: string | null, title_generation_attempted: boolean, };
 
 export type StoryThread = { id: number, project_id: number, thread_key: string, label: string, kind: string, status: string, current_cost: string | null, last_seen_chapter_no: number | null, last_artifact_id: number | null, notes: string, created_at: string, updated_at: string, };
 
@@ -52,6 +52,14 @@ export type StoryIndexSource = { project_id: number, chapter_id: number, source_
 export type StorySearchSource = { project_id: number, source_kind: string, source_id: number, chapter_id: number | null, chapter_no_sort: number | null, stage: string | null, source_artifact_id: number | null, source_text_hash: string, normalization_version: string, status: string, error: string | null, indexed_at: string, };
 
 export type DerivedIndexJob = { id: number, project_id: number, chapter_id: number | null, source_artifact_id: number | null, job_type: string, scope_key: string, status: string, attempt_count: number, next_attempt_at: string, last_error: string | null, created_at: string, started_at: string | null, finished_at: string | null, updated_at: string, };
+
+export type StoryChronologyStatus = "not_generated" | "pending" | "running" | "ready" | "failed";
+
+export type StoryChronologyEntry = { record_key: string, label: string | null, before: Array<string>, evidence: string | null, };
+
+export type StoryChronologySection = { ordered: boolean, order_is_partial: boolean, entries: Array<StoryChronologyEntry>, };
+
+export type StoryChronology = { status: StoryChronologyStatus, approved_chapters: number, indexed_chapters: number, error: string | null, sections: Array<StoryChronologySection>, };
 
 export type AdoptionProposal = { id: number, project_id: number, source_artifact_id: number, target_kind: string, target_id: number | null, operation: string, data: Record<string, unknown>, evidence_quote: string, target_snapshot: string | null, status: string, validation_error: string | null, decision_note: string, created_at: string, updated_at: string, };
 
@@ -107,13 +115,24 @@ export type OrchestratorTurnRequest = { project_id: number, chapter_id: number |
 /**
  * 消息归属的会话；为空时落到该书的默认会话。
  */
-conversation_id: number | null, };
+conversation_id: number | null, 
+/**
+ * Stage buttons lock execution to the currently selected chapter. Free chat
+ * keeps the selected chapter as ambient context and may target another
+ * chapter explicitly.
+ */
+chapter_id_locked: boolean, 
+/**
+ * 运行模式：`squad` 由主 Agent 委托专业子 Agent；`solo` 由单智能体一个人完成。
+ * 为空时按小队模式处理。
+ */
+mode: string | null, };
 
 export type OrchestratorTurnResponse = { kind: string, answer: string | null, parent_run: WorkflowRun | null, tasks: Array<WorkflowRun>, };
 
 export type AgentRunSummary = { run: WorkflowRun, artifact: Artifact | null, prepared_context_id: number | null, tool_invocations: Array<ToolInvocation>, proposals: Array<ActionProposal>, };
 
-export type RunEvent = { run_id: number, project_id: number, chapter_id: number | null, stage: string, sequence: number, kind: "completed" | "failed" | "cancelled" | "started" | "output_delta" | "output_reset" | "thinking_start" | "thinking_delta" | "thinking_end" | "cancellation_requested" | "proposal_warning" | "plan_updated" | "tool_started" | "tool_completed", delta: string, status: string, error: string | null, tool_key: string | null, tool_invocation_id: number | null, elapsed_ms: number | null, created_at: string, parent_run_id: number | null, agent_key: string | null, agent_role: string | null, task_title: string | null, };
+export type RunEvent = { run_id: number, project_id: number, chapter_id: number | null, stage: string, sequence: number, kind: "completed" | "failed" | "cancelled" | "started" | "output_delta" | "output_reset" | "thinking_start" | "thinking_delta" | "thinking_end" | "cancellation_requested" | "proposal_warning" | "plan_updated" | "tool_started" | "tool_completed", delta: string, status: string, error: string | null, tool_key: string | null, tool_invocation_id: number | null, elapsed_ms: number | null, created_at: string, parent_run_id: number | null, conversation_id?: number, agent_key: string | null, agent_role: string | null, task_title: string | null, };
 
 export type ActiveAgentRun = { id: number, project_id: number, chapter_id: number | null, stage: string, output: string, status: string, error: string | null, elapsed_ms: number, created_at: string, parent_run_id: number | null, run_kind: string, task_title: string | null, 
 /**
@@ -127,13 +146,18 @@ export type ChapterMemoryEntry = { text: string, evidence_quote: string, };
 
 export type ChapterMemoryView = { chapter_id: number, chapter_no: number, chapter_title: string, source_artifact_id: number, updated_at: string, summary: ChapterMemoryEntry | null, final_scene: ChapterMemoryEntry | null, last_action: ChapterMemoryEntry | null, state_changes: Array<ChapterMemoryEntry>, knowledge_changes: Array<ChapterMemoryEntry>, commitments: Array<ChapterMemoryEntry>, open_loops: Array<ChapterMemoryEntry>, immediate_next_intent: ChapterMemoryEntry | null, plan_reconciliation: Array<ChapterMemoryEntry>, };
 
-export type ProjectWorkspace = { project: Project, genre_skill: ProjectGenreSkill, chapters: Array<Chapter>, chapter_plans: Array<ChapterPlan>, formal_char_count: number, artifacts: Array<ArtifactSummary>, approvals: Array<Approval>, messages: Array<Message>, workflow_runs: Array<WorkflowRunSummary>, story_threads: Array<StoryThread>, canon_entries: Array<CanonEntry>, foreshadowings: Array<Foreshadowing>, story_entities: Array<StoryEntity>, story_events: Array<StoryEvent>, story_event_participants: Array<StoryEventParticipant>, story_facts: Array<StoryFact>, story_index_sources: Array<StoryIndexSource>, story_search_sources: Array<StorySearchSource>, index_jobs: Array<DerivedIndexJob>, adoption_proposals: Array<AdoptionProposal>, story_bible: StoryBible | null, story_arcs: Array<StoryArc>, story_bible_review: StoryBibleReview | null, canonical_fingerprint: string, settings: AiSettings, chapter_memories: Array<ChapterMemoryView>, };
+export type ProjectWorkspace = { project: Project, genre_skill: ProjectGenreSkill, chapters: Array<Chapter>, chapter_plans: Array<ChapterPlan>, formal_char_count: number, artifacts: Array<ArtifactSummary>, approvals: Array<Approval>, messages: Array<Message>, workflow_runs: Array<WorkflowRunSummary>, story_threads: Array<StoryThread>, canon_entries: Array<CanonEntry>, foreshadowings: Array<Foreshadowing>, story_entities: Array<StoryEntity>, story_events: Array<StoryEvent>, story_event_participants: Array<StoryEventParticipant>, story_facts: Array<StoryFact>, story_index_sources: Array<StoryIndexSource>, story_search_sources: Array<StorySearchSource>, index_jobs: Array<DerivedIndexJob>, adoption_proposals: Array<AdoptionProposal>, story_bible: StoryBible | null, story_arcs: Array<StoryArc>, story_bible_review: StoryBibleReview | null, canonical_fingerprint: string, settings: AiSettings, chapter_memories: Array<ChapterMemoryView>, story_chronology: StoryChronology, };
 
 export const V2_COMMANDS = {
   previewAgentRun: "preview_agent_run",
   startAgentRun: "start_agent_run",
   startOrchestratorTurn: "start_orchestrator_turn",
+  generateConversationTitle: "generate_conversation_title",
   listConversations: "list_conversations",
+  listArchivedConversations: "list_archived_conversations",
+  archiveConversation: "archive_conversation",
+  restoreConversation: "restore_conversation",
+  listActiveConversationRunIds: "list_active_conversation_run_ids",
   createConversation: "create_conversation",
   renameConversation: "rename_conversation",
   deleteConversation: "delete_conversation",
@@ -150,6 +174,7 @@ export const V2_COMMANDS = {
   getArtifact: "get_artifact_v2",
   listArtifactSummaries: "list_artifact_summaries",
   listIndexJobs: "list_index_jobs",
+  generateStoryChronology: "generate_story_chronology",
   listActionProposals: "list_action_proposals_v2",
   applyActionProposal: "apply_action_proposal",
   rejectActionProposal: "reject_action_proposal",

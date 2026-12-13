@@ -36,7 +36,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { api } from "../../api";
 import { ArtifactDiffPanel } from "../../components/ArtifactDiffPanel";
 import { ContinuityLibraryPanel } from "../../components/ContinuityLibraryPanel";
-import type { ContinuityLibraryFocus, EntityTimelineEntry, StoryIndexStatus } from "../../components/ContinuityLibraryPanel";
+import type { ContinuityLibraryFocus, EntityTimelineEntry, StoryIndexStatus, TimelineView } from "../../components/ContinuityLibraryPanel";
 import { KnowledgeSectionCard } from "../../components/KnowledgeSectionCard";
 import { Select } from "../../components/Select";
 import {
@@ -44,6 +44,12 @@ import {
   AssistantNarrationRow,
 } from "../agent-runs/ConversationTimelineRows";
 import { RunTimeline } from "../assistant-panel/RunTimeline";
+import { ConversationNavigation } from "../assistant-panel/ConversationNavigation";
+import {
+  isCurrentConversationProject,
+  removeConversationFromOpenTabs,
+  selectInitialConversationId,
+} from "./conversationSelection";
 import type { AssistantChatItem, AssistantFeedItem, AssistantTimelineItem } from "../assistant-panel/timeline";
 import {
   attachPendingProposals,
@@ -61,6 +67,7 @@ import type {
   AiProvider,
   AiSettings,
   Agent,
+  AgentMode,
   AgentToolDefinition,
   Artifact,
   CanonIssue,
@@ -170,6 +177,15 @@ export function parseReviewSummary(content: string): string {
   return "";
 }
 
+function parseReviewLedger(content: string): { ledger_report?: LedgerContinuityReport | null; ledger_status?: string } {
+  try {
+    const report = JSON.parse(content);
+    return report && typeof report === "object" && !Array.isArray(report) ? report : {};
+  } catch {
+    return {};
+  }
+}
+
 export function formatReviewInstructions(issues: ReviewIssue[]): string {
   if (issues.length === 0) return "";
   const details = issues.map((issue, index) => {
@@ -196,13 +212,21 @@ export function buildChapterAgentPrompt(
   chapterLabel: string,
   stage: Extract<Stage, "draft" | "review" | "revision">,
   extraInstruction = "",
+  mode: AgentMode = "squad",
 ) {
   const action = stage === "review"
     ? "提交一轮试读检查"
     : stage === "revision"
       ? "生成一版章节修订候选稿"
       : "生成一版新的章节候选版本";
-  const prompt = `请由主 Agent 处理《${projectTitle}》的${chapterLabel}：${action}。请先确认任务类型，再委托对应的专业 Agent 执行。结果必须作为候选版本放入工作区供我确认采用，不要直接替换正文。`;
+  // 小队模式由主 Agent 转派专业子 Agent；单智能体模式由它自己完成。
+  const lead = mode === "solo"
+    ? "请由单智能体处理"
+    : "请由主 Agent 处理";
+  const handoff = mode === "solo"
+    ? "请确认任务类型后自己完成这一步。"
+    : "请先确认任务类型，再委托对应的专业 Agent 执行。";
+  const prompt = `${lead}《${projectTitle}》的${chapterLabel}：${action}。${handoff}结果必须作为候选版本放入工作区供我确认采用，不要直接替换正文。`;
   const hint = extraInstruction.trim();
   return hint ? `${prompt}\n\n补充要求：${hint}` : prompt;
 }
@@ -464,6 +488,7 @@ type SettingsCategory = "ai" | "agents" | "skills" | "editor" | "data" | "appear
 type AssistantMessageOptions = {
   sourceArtifactId?: number | null;
   stage?: Stage;
+  lockedChapterId?: number;
   storyArchitectMode?: StoryArchitectMode | null;
   referenceSelection?: ReferenceSelection | null;
 };
@@ -477,6 +502,7 @@ type AssistantChatMessage = { id: string; role: "user" | "assistant"; content: s
  */
 type ConversationRuntime = {
   draft: string;
+  revisionTarget: { chapterId: number; reportId: number } | null;
   messages: AssistantChatMessage[];
   historyCutoff: number | null;
   timelineEvents: RunEvent[];
@@ -491,6 +517,7 @@ type ConversationRuntime = {
 function emptyConversationRuntime(): ConversationRuntime {
   return {
     draft: "",
+    revisionTarget: null,
     messages: [],
     historyCutoff: null,
     timelineEvents: [],
@@ -507,7 +534,17 @@ const ASSISTANT_PANEL_WIDTH_STORAGE_KEY = "book-studio.agent-panel-width";
 const ASSISTANT_PANEL_DEFAULT_WIDTH = 360;
 const ASSISTANT_PANEL_MIN_WIDTH = 300;
 const ASSISTANT_PANEL_MAX_WIDTH = 520;
+const AGENT_MODE_STORAGE_KEY = "book-studio.agent-mode";
 const MAX_REFERENCE_FILE_BYTES = 20 * 1024 * 1024;
+
+/** 记住上次选的运行模式；认不出来的值一律按小队模式处理。 */
+function readAgentMode(): AgentMode {
+  try {
+    return window.localStorage.getItem(AGENT_MODE_STORAGE_KEY) === "solo" ? "solo" : "squad";
+  } catch {
+    return "squad";
+  }
+}
 
 function decodeReferenceText(buffer: ArrayBuffer) {
   const bytes = new Uint8Array(buffer);
@@ -542,11 +579,65 @@ export function isTopLevelStreamingRun(run: ActiveAgentRun | null | undefined) {
  * 运行归属未知时回落到当前会话，保证事件不会凭空消失。
  */
 export function resolveEventConversationId(
-  event: { run_id: number; parent_run_id: number | null },
+  event: { run_id: number; parent_run_id: number | null; conversation_id?: number | null },
   runConversations: Record<number, number>,
   fallbackConversationId: number | null,
 ): number | null {
-  return runConversations[event.parent_run_id ?? event.run_id] ?? fallbackConversationId;
+  return event.conversation_id ?? runConversations[event.parent_run_id ?? event.run_id] ?? fallbackConversationId;
+}
+
+export function shouldIgnoreAssistantEnter(event: { isComposing?: boolean; keyCode?: number }) {
+  return Boolean(event.isComposing || event.keyCode === 229);
+}
+
+export function isConversationForeground(activeConversationId: number | null, conversationId: number | null) {
+  return conversationId != null && activeConversationId === conversationId;
+}
+
+export function watchdogCancellationAccepted(status: string | null | undefined) {
+  return status === "cancellation_requested" || status === "cancelled";
+}
+
+export async function stopAndDeleteConversation(
+  listActiveRunIds: () => Promise<number[]>,
+  cancelRun: (runId: number) => Promise<unknown>,
+  deleteConversation: () => Promise<void>,
+  wait: (milliseconds: number) => Promise<unknown> = (milliseconds) =>
+    new Promise((resolve) => globalThis.setTimeout(resolve, milliseconds)),
+  maxChecks = 180,
+) {
+  const activeRunIds = await listActiveRunIds();
+  if (activeRunIds.length === 0) return deleteConversation();
+
+  await Promise.all(activeRunIds.map(cancelRun));
+  for (let check = 0; check < maxChecks; check += 1) {
+    if ((await listActiveRunIds()).length === 0) return deleteConversation();
+    if (check + 1 < maxChecks) await wait(500);
+  }
+  throw new Error("会话中的 Agent 任务仍在收尾，请稍后重试删除");
+}
+
+/** 往时间线追加一条运行事件；同一条事件重复到达时只算一次。 */
+export function appendRunEvent(current: RunEvent[], event: RunEvent) {
+  if (current.some((item) => item.run_id === event.run_id && item.sequence === event.sequence)) {
+    return current;
+  }
+  return [...current, event];
+}
+
+export function shouldApplyAgentArtifactToWorkspace(
+  activeConversationId: number | null,
+  eventConversationId: number | null,
+  selectedChapterId: number | null,
+  eventChapterId: number | null,
+  surface: MainSurface,
+) {
+  return surface === "workbench"
+    && activeConversationId != null
+    && activeConversationId === eventConversationId
+    && selectedChapterId != null
+    && eventChapterId != null
+    && selectedChapterId === eventChapterId;
 }
 
 export function splitThinkingContent(content: string, active: boolean) {
@@ -665,8 +756,11 @@ export function BookStudioWorkspace() {
   // ---------- 多会话并行 ----------
   // 一本书可以有多个会话标签，每个会话有独立的消息历史、输入草稿和主 Agent 运行，
   // 不同会话可以同时跑，互不阻塞。
-  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [activeConversations, setActiveConversations] = useState<Conversation[]>([]);
+  const [archivedConversations, setArchivedConversations] = useState<Conversation[]>([]);
+  const [deletingConversationIds, setDeletingConversationIds] = useState<number[]>([]);
   const [activeConversationId, setActiveConversationId] = useState<number | null>(null);
+  const [assistantPanelView, setAssistantPanelView] = useState<"chat" | "history">("chat");
   const [conversationRuntimes, setConversationRuntimes] = useState<Record<number, ConversationRuntime>>({});
   const [cancellingChildRunIds, setCancellingChildRunIds] = useState<number[]>([]);
   const [delegatedRunEvents, setDelegatedRunEvents] = useState<Record<number, RunEvent[]>>({});
@@ -674,7 +768,6 @@ export function BookStudioWorkspace() {
   const [versionDrawerOpen, setVersionDrawerOpen] = useState(false);
   const [qualityReport, setQualityReport] = useState<QualityReport | null>(null);
   const [continuityReport, setContinuityReport] = useState<ContinuityReport | null>(null);
-  const [ledgerContinuityReport, setLedgerContinuityReport] = useState<LedgerContinuityReport | null>(null);
   const [chapterGateReport, setChapterGateReport] = useState<ChapterGateReport | null>(null);
   const [chapterSplitPlan, setChapterSplitPlan] = useState<ChapterSplitPlan | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -704,6 +797,7 @@ export function BookStudioWorkspace() {
   const [libraryFocus, setLibraryFocus] = useState<PlanFocus>("setting");
   const [libraryMode, setLibraryMode] = useState<ContentSurface>("workbench");
   const [memoryFocus, setMemoryFocus] = useState<ContinuityLibraryFocus>("events");
+  const [timelineViews, setTimelineViews] = useState<Record<"events" | "character-timeline", TimelineView>>({ events: "chapter", "character-timeline": "chapter" });
   const [selectedLibraryEntityId, setSelectedLibraryEntityId] = useState<number | null>(null);
   const [showKnowledgeComposer, setShowKnowledgeComposer] = useState(false);
   const [knowledgeTitle, setKnowledgeTitle] = useState("");
@@ -737,13 +831,20 @@ export function BookStudioWorkspace() {
       : ASSISTANT_PANEL_DEFAULT_WIDTH;
   });
   const [assistantPanelResizing, setAssistantPanelResizing] = useState(false);
+  // 小队模式 / 单智能体模式：全局一个模式，所有书和会话统一。
+  const [agentMode, setAgentMode] = useState<AgentMode>(readAgentMode);
   const activeProjectRequestRef = useRef<number | null>(null);
   const activeAgentRunIdRef = useRef<number | null>(null);
   // 运行 → 会话。事件流里没有会话字段，靠这张表把事件路由回发起它的会话。
   const runConversationRef = useRef<Record<number, number>>({});
   // 当前会话的 ref：事件回调不随会话切换重建，用 ref 才能拿到最新值。
   const activeConversationIdRef = useRef<number | null>(null);
+  const assistantPanelViewRef = useRef<"chat" | "history">("chat");
+  const selectedChapterIdRef = useRef<number | null>(null);
+  const mainSurfaceRef = useRef<MainSurface>(mainSurface);
+  const viewModeRef = useRef<ViewMode>(viewMode);
   const creatingConversationRef = useRef(false);
+  const deletingConversationIdsRef = useRef(new Set<number>());
   const referenceFileInputRef = useRef<HTMLInputElement | null>(null);
   const assistantInputRef = useRef<HTMLTextAreaElement | null>(null);
   const assistantFeedRef = useRef<HTMLDivElement | null>(null);
@@ -751,7 +852,6 @@ export function BookStudioWorkspace() {
   const mainFeedScrollTopRef = useRef<number | null>(null);
   const assistantPanelRef = useRef<HTMLElement | null>(null);
   const bookMenuRef = useRef<HTMLDivElement | null>(null);
-  const autoFilledReviewArtifactRef = useRef<string | null>(null);
   const chapterArtifactSelectionsRef = useRef(new Map<string, number>());
 
   useEffect(() => {
@@ -761,6 +861,12 @@ export function BookStudioWorkspace() {
       chapterArtifactSelectionsRef.current.set(`${selectedProjectId}:${selectedChapterId}`, selectedArtifactId);
     }
   }, [detail, mainSurface, selectedProjectId, selectedChapterId, selectedArtifactId]);
+
+  useEffect(() => {
+    selectedChapterIdRef.current = selectedChapterId;
+    mainSurfaceRef.current = mainSurface;
+    viewModeRef.current = viewMode;
+  }, [selectedChapterId, mainSurface, viewMode]);
 
   const activeSurface = mainSurface === "plan" ? libraryMode : mainSurface;
 
@@ -854,12 +960,15 @@ export function BookStudioWorkspace() {
 
   function setRuntimeDraft(
     conversationId: number | null,
-    value: string | ((current: string) => string),
+    draft: string,
   ) {
     updateConversationRuntime(conversationId, (current) => ({
-      draft: typeof value === "function" ? value(current.draft) : value,
+      draft,
+      revisionTarget: draft.trim() ? current.revisionTarget : null,
     }));
-  }  function conversationIdForRun(runId: number | null | undefined): number | null {
+  }
+
+  function conversationIdForRun(runId: number | null | undefined): number | null {
     if (runId == null) return null;
     return runConversationRef.current[runId] ?? null;
   }
@@ -902,6 +1011,7 @@ export function BookStudioWorkspace() {
   }
 
   function switchContentSurface(surface: ContentSurface) {
+    mainSurfaceRef.current = surface;
     setLibraryOriginSurface(surface);
     setMainSurface(surface);
     setLibraryMode(surface);
@@ -993,30 +1103,53 @@ export function BookStudioWorkspace() {
     activeConversationIdRef.current = activeConversationId;
   }, [activeConversationId]);
 
+  useEffect(() => {
+    assistantPanelViewRef.current = assistantPanelView;
+  }, [assistantPanelView]);
+
   // 多会话并行：加载这本书的会话列表。切换书籍时会话整体换掉。
   useEffect(() => {
     if (!selectedProjectId) {
-      setConversations([]);
+      setActiveConversations([]);
+      setArchivedConversations([]);
       setActiveConversationId(null);
       return;
     }
     let disposed = false;
+    let storedId: number | null = null;
+    try {
+      const rawStoredId = Number(window.localStorage.getItem(`book-studio.active-conversation:${selectedProjectId}`));
+      if (Number.isSafeInteger(rawStoredId) && rawStoredId > 0) storedId = rawStoredId;
+    } catch {
+      // The session still opens normally when browser storage is unavailable.
+    }
     void api.listConversations(selectedProjectId)
       .then((list) => {
-        if (disposed || activeProjectRequestRef.current !== selectedProjectId) return;
-        setConversations(list);
-        setActiveConversationId((current) =>
-          current != null && list.some((item) => item.id === current)
-            ? current
-            : list[0]?.id ?? null);
+        if (disposed || !isCurrentConversationProject(selectedProjectId, activeProjectRequestRef.current)) return;
+        setActiveConversations(list);
+        const selectedId = selectInitialConversationId(list, storedId);
+        activeConversationIdRef.current = selectedId;
+        setActiveConversationId(selectedId);
       })
       .catch((err) => {
-        if (!disposed && activeProjectRequestRef.current === selectedProjectId) setError(String(err));
+        if (!disposed && isCurrentConversationProject(selectedProjectId, activeProjectRequestRef.current)) setError(String(err));
       });
     return () => {
       disposed = true;
     };
   }, [selectedProjectId]);
+
+  useEffect(() => {
+    if (selectedProjectId == null || activeConversationId == null) return;
+    try {
+      window.localStorage.setItem(
+        `book-studio.active-conversation:${selectedProjectId}`,
+        String(activeConversationId),
+      );
+    } catch {
+      // The selected session remains usable without browser storage.
+    }
+  }, [selectedProjectId, activeConversationId]);
 
   useEffect(() => {
     if (!selectedProjectId) return;
@@ -1071,10 +1204,12 @@ export function BookStudioWorkspace() {
           ...current,
           [event.run_id]: [...(current[event.run_id] ?? []), event],
         }));
+        // 单智能体的每一步都是它自己：整段过程直接进主时间线，不画成子任务行。
+        const isSoloStep = event.agent_key === "solo";
+        if (isSoloStep || event.kind === "started") {
+          setRuntimeTimelineEvents(conversationId, (current) => appendRunEvent(current, event));
+        }
         if (event.kind === "started") {
-          setRuntimeTimelineEvents(conversationId, (current) => current.some((item) => item.run_id === event.run_id)
-            ? current
-            : [...current, event]);
           void refreshDetailBestEffort(event.project_id, "子任务状态");
         }
         if (["completed", "failed", "cancelled"].includes(event.kind)) {
@@ -1090,6 +1225,11 @@ export function BookStudioWorkspace() {
       }
       if (event.stage === "orchestrator" && ["completed", "failed", "cancelled"].includes(event.kind)) {
         setRuntimeCancellationRequested(conversationId, false);
+      }
+      if (event.parent_run_id == null
+        && ["completed", "failed", "cancelled"].includes(event.kind)
+        && assistantPanelViewRef.current === "history") {
+        void refreshArchivedConversations(event.project_id);
       }
       if (event.kind === "tool_started" || event.kind === "tool_completed") {
         if (activeAgentRunIdRef.current == null) activeAgentRunIdRef.current = event.run_id;
@@ -1147,7 +1287,6 @@ export function BookStudioWorkspace() {
     let disposed = false;
     const parentRuns = detail.workflow_runs
       .filter((run) => run.run_kind === "orchestrator")
-      .filter((run) => run.chapter_id == null || run.chapter_id === selectedChapterId)
       .slice(0, 8);
     const parentIds = new Set(parentRuns.map((run) => run.id));
     const childRuns = detail.workflow_runs.filter(
@@ -1185,7 +1324,7 @@ export function BookStudioWorkspace() {
     return () => {
       disposed = true;
     };
-  }, [detail, selectedChapterId, selectedProjectId]);
+  }, [detail, selectedProjectId]);
 
   useEffect(() => {
     setContextPreview(null);
@@ -1216,6 +1355,16 @@ export function BookStudioWorkspace() {
     if (typeof window === "undefined") return;
     window.localStorage.setItem(ASSISTANT_PANEL_WIDTH_STORAGE_KEY, String(assistantPanelWidth));
   }, [assistantPanelWidth]);
+
+  /** 切换运行模式：立即生效并记住，重开应用还是同一个模式。 */
+  function updateAgentMode(mode: AgentMode) {
+    setAgentMode(mode);
+    try {
+      window.localStorage.setItem(AGENT_MODE_STORAGE_KEY, mode);
+    } catch {
+      // 存不进去也不影响这一轮运行。
+    }
+  }
 
   useEffect(() => {
     if (!detail) return;
@@ -1499,7 +1648,7 @@ export function BookStudioWorkspace() {
         const previousJobs = queryClient.getQueryData<ProjectWorkspace>(queryKey)?.index_jobs ?? [];
         const jobsById = new Map(jobs.map((job) => [job.id, job]));
         const storyIndexFinished = previousJobs.some((job) => {
-          if (job.job_type !== "story_chapter" || (job.status !== "pending" && job.status !== "running")) return false;
+          if ((job.job_type !== "story_chapter" && job.job_type !== "story_chronology") || (job.status !== "pending" && job.status !== "running")) return false;
           const nextStatus = jobsById.get(job.id)?.status;
           return nextStatus !== "pending" && nextStatus !== "running";
         });
@@ -1567,6 +1716,10 @@ export function BookStudioWorkspace() {
     if (!selectedArtifact || selectedArtifact.stage !== "review") return "";
     return parseReviewSummary(selectedArtifact.content);
   }, [selectedArtifact]);
+  const reviewLedger = useMemo(() => selectedArtifact?.stage === "review"
+    ? parseReviewLedger(selectedArtifact.content) : {}, [selectedArtifact]);
+  const ledgerContinuityReport = reviewLedger.ledger_report?.artifact_id === selectedArtifact?.parent_artifact_id
+    ? reviewLedger.ledger_report : null;
 
   const selectedArtifactIsCurrentBody =
     Boolean(selectedChapter?.current_artifact_id && selectedArtifact) &&
@@ -1619,18 +1772,8 @@ export function BookStudioWorkspace() {
     return detail.messages
       // 多会话并行：每条会话只看自己那条线程的消息。
       .filter((message) => message.conversation_id == null || message.conversation_id === activeConversationId)
-      .filter((message) => message.chapter_id == null || message.chapter_id === selectedChapterId)
       .slice(0, 12);
-  }, [detail, selectedChapterId, activeConversationId]);
-
-  const visibleAssistantTimelineEvents = useMemo(
-    () => runtime.timelineEvents.filter(
-      // 编排事件不再整条丢弃：能渲染哪些 kind 由 timeline 的白名单决定（计划卡、委托播报、警示），
-      // 终态答复仍由 assistant 消息呈现，不会在这里重复。
-      (event) => event.chapter_id == null || event.chapter_id === selectedChapterId,
-    ),
-    [runtime.timelineEvents, selectedChapterId],
-  );
+  }, [detail, activeConversationId]);
 
   const orchestratorRunIsActive = useMemo(
     () => isOrchestratorRunActive(
@@ -1671,7 +1814,7 @@ export function BookStudioWorkspace() {
 
   const assistantFeedItems = useMemo(() => {
     const timeline = attachPendingProposals(
-      groupReadToolItems(buildAssistantTimeline(visibleAssistantTimelineEvents)),
+      groupReadToolItems(buildAssistantTimeline(runtime.timelineEvents)),
       actionProposals,
     );
     const timelineOutputs = new Set(
@@ -1725,11 +1868,20 @@ export function BookStudioWorkspace() {
     runtime.messages,
     detail,
     selectedChapterId,
-    visibleAssistantTimelineEvents,
+    runtime.timelineEvents,
     visibleMessages,
   ]);
 
   const pendingActionProposalCount = actionProposals.filter((proposal) => proposal.status === "pending").length;
+  const orchestratorAgent = agentCatalog.find((agent) => agent.stage === "orchestrator");
+  const soloAgent = agentCatalog.find((agent) => agent.stage === "solo");
+  // 面板显示的是当前模式真正在用的那个 Agent：模式换了，名字和模型跟着换。
+  const activeAgent = agentMode === "solo"
+    ? (soloAgent ?? orchestratorAgent)
+    : orchestratorAgent;
+  const orchestratorModel = (activeAgent?.uses_global_runtime_settings
+    ? settings.model
+    : activeAgent?.model || settings.model) || "默认模型";
   const selectedSubagentEvents = useMemo(
     () => (runtime.selectedSubagentRunId != null ? delegatedRunEvents[runtime.selectedSubagentRunId] ?? [] : []),
     [delegatedRunEvents, runtime.selectedSubagentRunId]
@@ -1799,12 +1951,18 @@ export function BookStudioWorkspace() {
       });
   }, [runSummariesById]);
 
-  const feedOutputIds = useMemo(
-    () => assistantFeedItems.filter((item) => item.kind === "output").map((item) => item.id),
-    [assistantFeedItems]
-  );
-  const lastOutputItemId = feedOutputIds[feedOutputIds.length - 1] ?? null;
-  const liveOutputItemId = runtime.streamingRun ? lastOutputItemId : null;
+  const completedArtifactRunIds = useMemo(() => new Set(
+    (detail?.workflow_runs ?? []).filter((run) =>
+      run.status === "success" && run.conversation_id === activeConversationId
+      && ["draft", "revision", "review"].includes(run.stage),
+    ).map((run) => run.id),
+  ), [detail, activeConversationId]);
+  useEffect(() => {
+    for (const item of assistantFeedItems) {
+      const runId = "runId" in item && typeof item.runId === "number" ? item.runId : null;
+      if (runId != null && completedArtifactRunIds.has(runId)) ensureRunPayloads(runId);
+    }
+  }, [assistantFeedItems, completedArtifactRunIds, ensureRunPayloads]);
 
   // 只在用户本来就读底部时跟随滚动；上翻阅读历史时不拽回。
   // 从子会话返回时不跳最新输出，恢复进入前主会话的阅读位置。
@@ -1865,7 +2023,7 @@ export function BookStudioWorkspace() {
       return {
         state: reviewIssueCount > 0 ? "needs_revision" : "ready_to_adopt",
         label: reviewIssueCount > 0 ? `试读发现 ${reviewIssueCount} 个问题` : "试读完成，可采用",
-        actionLabel: reviewIssueCount > 0 ? "修订建议已就绪" : adoptionActionLabel,
+        actionLabel: reviewIssueCount > 0 ? "填入修订建议" : adoptionActionLabel,
         bodyArtifact,
         reviewArtifact: selectedArtifact,
         reviewIssueCount,
@@ -1924,9 +2082,16 @@ export function BookStudioWorkspace() {
   function openProject(projectId: number | null) {
     activeProjectRequestRef.current = projectId;
     setBookMenuOpen(false);
-    // 重复点击同一本书时不清空会话时间线：清空后没有重新加载路径，
-    // 历史事件会永久丢失（仅项目真正切换时才重置会话数据）。
     const projectChanged = projectId !== selectedProjectId;
+    if (projectChanged) {
+      // 会话运行时按 conversation_id 保留；切换项目只切换选择，不清空旧项目状态。
+      activeConversationIdRef.current = null;
+      setActiveConversationId(null);
+      setActiveConversations([]);
+      setArchivedConversations([]);
+      setAssistantPanelView("chat");
+      setDelegatedRunEvents({});
+    }
     showNotice(null);
     setError(null);
     setSelectedProjectId(projectId);
@@ -1935,27 +2100,12 @@ export function BookStudioWorkspace() {
     setSelectedArtifactId(null);
     setCompareArtifactId(null);
     setExplicitArchitectSourceId(null);
-    setRuntimeStreamingRun(activeConversationId, null);
-    setRuntimeLastAgentRun(activeConversationId, null);
     activeAgentRunIdRef.current = null;
     setStorySearchStatus(null);
     setQualityReport(null);
     setContinuityReport(null);
-    setLedgerContinuityReport(null);
     setChapterGateReport(null);
     setChapterSplitPlan(null);
-    autoFilledReviewArtifactRef.current = null;
-    setRuntimeDraft(activeConversationId, "");
-    setRuntimeMessages(activeConversationId, []);
-    setRuntimeHistoryCutoff(activeConversationId, null);
-    if (projectChanged) {
-      setRuntimeTimelineEvents(activeConversationId, []);
-      setDelegatedRunEvents({});
-    }
-    setRuntimeSelectedSubagentRunId(activeConversationId, null);
-    setRuntimeAdvancedOpen(activeConversationId, false);
-    setRuntimeParentRunId(activeConversationId, null);
-    setRuntimeCancellationRequested(activeConversationId, false);
     setChapterDraft("");
     setContextQuery("");
     setContextSnippets([]);
@@ -2083,7 +2233,10 @@ export function BookStudioWorkspace() {
   }
 
   function mergeAssistantRunEvents(events: RunEvent[]) {
-    const timelineEvents = events.filter((event) => !event.parent_run_id || event.kind === "started");
+    // 单智能体的步骤事件也进主时间线：它就是同一个人在做事，不是另一支队伍。
+    const timelineEvents = events.filter(
+      (event) => !event.parent_run_id || event.kind === "started" || event.agent_key === "solo",
+    );
     if (timelineEvents.length > 0) {
       // 多会话并行：时间线事件按会话分组落到各自的会话里。
       const grouped = new Map<number, RunEvent[]>();
@@ -2130,11 +2283,11 @@ export function BookStudioWorkspace() {
     if (!terminal) return false;
 
     if (summary.run.status === "failed") {
-      const message = summary.run.error || "主 Agent 运行失败，请检查配置后重试。";
-      setError(message);
-      appendAssistantMessage(`run-${runId}-failed`, `这次主 Agent 任务没有完成：${message}`, conversationId);
+      const message = summary.run.error || "Agent 运行失败，请检查配置后重试。";
+      if (isConversationForeground(activeConversationIdRef.current, conversationId)) setError(message);
+      appendAssistantMessage(`run-${runId}-failed`, `这次任务没有完成：${message}`, conversationId);
     } else if (summary.run.status === "cancelled") {
-      appendAssistantMessage(`run-${runId}-cancelled`, "已停止主 Agent 任务，当前内容没有自动应用。", conversationId);
+      appendAssistantMessage(`run-${runId}-cancelled`, "已停止任务，当前内容没有自动应用。", conversationId);
     } else if (summary.run.output.trim() && !events.some((event) => event.kind === "output_delta" && event.delta.trim())) {
       const started = events.find((event) => event.kind === "started") ?? events[0];
       if (started) {
@@ -2150,7 +2303,8 @@ export function BookStudioWorkspace() {
         }]));
       }
     }
-    await refreshDetailBestEffort(summary.run.project_id, "主 Agent 回复");
+    await refreshDetailBestEffort(summary.run.project_id, "主 Agent 回复", () =>
+      isConversationForeground(activeConversationIdRef.current, conversationId));
     return true;
   }
 
@@ -2173,7 +2327,24 @@ export function BookStudioWorkspace() {
         // 最后一次同步也失败：走到下面的看门狗收口。
       }
       const conversationId = conversationIdForRun(runId);
-      const message = "主 Agent 运行超过 20 分钟没有返回结果，已按中断处理。可以重新发送指令。";
+      let cancellationSummary: AgentRunSummary | null = null;
+      try {
+        cancellationSummary = await api.cancelAgentRun(runId);
+        setRuntimeLastAgentRun(conversationId, cancellationSummary);
+      } catch {
+        // 没拿到后端确认时不能假装运行已停止，也不能解除会话运行锁。
+      }
+      if (cancellationSummary && ["success", "failed", "cancelled"].includes(cancellationSummary.run.status)) {
+        await syncOrchestratorRun(runId).catch(() => false);
+        return;
+      }
+      if (!watchdogCancellationAccepted(cancellationSummary?.run.status)) {
+        const message = "Agent 运行超过 20 分钟没有返回，后端未确认停止；任务仍在运行，请点击“停止 Agent”后再重试。";
+        appendAssistantMessage(`run-${runId}-watchdog-stop-failed`, message, conversationId);
+        if (isConversationForeground(activeConversationIdRef.current, conversationId)) setError(message);
+        return;
+      }
+      const message = "Agent 运行超过 20 分钟未返回，已发送停止请求，可以重新发送指令。";
       // 合成一条终态事件而不是只清 parentRunId：时间线里的思考/工具行需要它来封口，
       // 否则计时器还会继续涨。
       setRuntimeTimelineEvents(conversationId, (current) => mergeRunEvents(current, [{
@@ -2182,9 +2353,9 @@ export function BookStudioWorkspace() {
         chapter_id: null,
         stage: "orchestrator",
         sequence: Number.MAX_SAFE_INTEGER,
-        kind: "failed",
+        kind: "cancelled",
         delta: "",
-        status: "failed",
+        status: "cancelled",
         error: message,
         tool_key: null,
         tool_invocation_id: null,
@@ -2197,8 +2368,8 @@ export function BookStudioWorkspace() {
       }]));
       setRuntimeParentRunId(conversationId, null);
       setRuntimeCancellationRequested(conversationId, false);
-      appendAssistantMessage(`run-${runId}-watchdog`, message, conversationId);
-      showNotice(message, "warn");
+      appendAssistantMessage(`run-${runId}-cancelled`, message, conversationId);
+      if (isConversationForeground(activeConversationIdRef.current, conversationId)) showNotice(message, "warn");
     })();
   }
 
@@ -2209,12 +2380,17 @@ export function BookStudioWorkspace() {
     });
   }
 
-  async function hydrateFinishedAgentRun(event: RunEvent, conversationId: number | null) {
+  async function hydrateFinishedAgentRun(event: RunEvent, fallbackConversationId: number | null) {
     if (activeProjectRequestRef.current !== event.project_id) return;
     try {
       const summary = await api.getAgentRun(event.run_id);
       if (activeProjectRequestRef.current !== event.project_id) return;
-      if (summary.run.conversation_id != null) rememberRunConversation(event.run_id, summary.run.conversation_id);
+      const conversationId = event.conversation_id
+        ?? conversationIdForRun(event.parent_run_id)
+        ?? summary.run.conversation_id
+        ?? fallbackConversationId;
+      const isForeground = () => isConversationForeground(activeConversationIdRef.current, conversationId);
+      rememberRunConversation(event.run_id, conversationId);
       setRuntimeLastAgentRun(conversationId, summary);
       // 工具载荷（参数/结果）只在运行摘要里：缓存起来供时间线展开时懒取，避免把大载荷塞进广播事件。
       setRunSummariesById((current) => ({ ...current, [event.run_id]: summary }));
@@ -2222,11 +2398,11 @@ export function BookStudioWorkspace() {
 
       if (event.kind === "failed") {
         const message = event.error ?? summary.run.error ?? "Agent 运行失败，请检查配置后重试。";
-        setError(message);
+        if (isForeground()) setError(message);
         appendAssistantMessage(`run-${event.run_id}-failed`, `这次${stageLabel(summary.run.stage)}任务没有完成：${message}`, conversationId);
       } else if (event.kind === "cancelled") {
-        showNotice("Agent 运行已取消");
-        appendAssistantMessage(`run-${event.run_id}-cancelled`, `已停止${stageLabel(summary.run.stage)}任务，当前内容没有自动应用。`, conversationId);
+        if (isForeground()) showNotice("Agent 运行已取消");
+        appendAssistantMessage(`run-${event.run_id}-cancelled`, `已停止${stageLabel(summary.run.stage)}任务。`, conversationId);
       }
 
       // A completed orchestrator run without delegated work is an ordinary
@@ -2255,71 +2431,54 @@ export function BookStudioWorkspace() {
         return;
       }
 
+      if (event.kind !== "completed") return;
       const isFoundationRun = ["setting", "outline", "characters"].includes(summary.run.stage);
       // Foundation runs now persist canon_entries directly. If an older backend
       // returns a Markdown artifact, never surface it as the current result: that
       // would make the UI look as if the card-first flow had silently regressed.
       if (summary.artifact && isFoundationRun) {
-        await refreshDetailBestEffort(event.project_id, "结构化资料卡刷新");
-        if (event.kind === "completed") {
-          const message = "检测到旧版 Markdown 候选，已隐藏；请用当前版本重新运行，结果会直接写入资料卡。";
-          showNotice(message);
-          appendAssistantMessage(`run-${event.run_id}-legacy-foundation`, message, conversationId);
-        }
+        appendAssistantMessage(`run-${event.run_id}-legacy-foundation`, "此任务生成了旧版 Markdown 候选，请用当前版本重新运行。", conversationId);
       } else if (summary.artifact) {
-        const stage = asStage(summary.artifact.stage);
-        if (stage) setSelectedStage(stage);
-        setSelectedArtifactId(summary.artifact.id);
-        await refreshDetailBestEffort(event.project_id, "Agent 运行");
-        if (summary.artifact.stage === "review" && summary.artifact.parent_artifact_id) {
-          try {
-            setLedgerContinuityReport(
-              await api.checkArtifactLedgerContinuity({
-                project_id: event.project_id,
-                artifact_id: summary.artifact.parent_artifact_id,
-              })
-            );
-          } catch {
-            // Trial reading already completed. The ledger is an additional, non-blocking check.
-            setLedgerContinuityReport(null);
-          }
+        const artifact = summary.artifact;
+        const title = `${stageLabel(artifact.stage)} v${artifact.version}`;
+        const proposalCount = summary.proposals.filter((proposal) => proposal.status === "pending").length;
+        const proposalHint = proposalCount > 0 ? `另有 ${proposalCount} 条待确认提案。` : "";
+        appendAssistantMessage(`run-${event.run_id}-completed`, `已生成${title}。${proposalHint}`, conversationId);
+        await refreshDetailBestEffort(event.project_id, "Agent 运行", isForeground);
+        if (activeProjectRequestRef.current === event.project_id && viewModeRef.current === "main"
+          && shouldApplyAgentArtifactToWorkspace(activeConversationIdRef.current, conversationId,
+            selectedChapterIdRef.current, artifact.chapter_id ?? null, mainSurfaceRef.current)) {
+          const stage = asStage(artifact.stage);
+          if (stage) setSelectedStage(stage);
+          setSelectedArtifactId(artifact.id);
+          showNotice(`已生成${title}`);
         }
-        if (event.kind === "completed") {
-          showNotice(`${stageLabel(summary.artifact.stage)}已生成 v${summary.artifact.version}`);
-          const proposalHint = summary.proposals.length > 0
-            ? `另有 ${summary.proposals.length} 条待确认提案。`
-            : "结果已放入主编辑区，等待你确认或继续修订。";
-          appendAssistantMessage(
-            `run-${event.run_id}-completed`,
-            `已生成${stageLabel(summary.artifact.stage)} v${summary.artifact.version}。${proposalHint}`,
-            conversationId,
-          );
-        }
-      } else if (event.kind === "completed" && isFoundationRun) {
-        await refreshDetailBestEffort(event.project_id, "结构化资料卡刷新");
+        return;
+      } else if (isFoundationRun) {
         const message = summary.run.output || "故事架构 Agent 已直接更新结构化资料卡。";
-        showNotice(message);
         appendAssistantMessage(`run-${event.run_id}-completed`, message, conversationId);
-      } else if (event.kind === "completed") {
-        appendAssistantMessage(
-          `run-${event.run_id}-completed`,
-          `已完成${stageLabel(summary.run.stage)}任务。结果已放入主编辑区，等待你确认或继续修订。`,
-          conversationId,
-        );
+        if (isForeground()) showNotice(message);
+      } else {
+        appendAssistantMessage(`run-${event.run_id}-completed`, `已完成${stageLabel(summary.run.stage)}任务。`, conversationId);
       }
+      await refreshDetailBestEffort(event.project_id, "Agent 运行", isForeground);
     } catch (error) {
       if (activeProjectRequestRef.current === event.project_id) {
-        setError(`运行已结束，但详情读取失败：${String(error)}`);
-        appendAssistantMessage(`run-${event.run_id}-error`, `运行结果已返回，但详情读取失败：${String(error)}`, conversationId);
+        if (isConversationForeground(activeConversationIdRef.current, fallbackConversationId)) {
+          setError(`运行已结束，但详情读取失败：${String(error)}`);
+        }
+        appendAssistantMessage(`run-${event.run_id}-error`, `运行结果已返回，但详情读取失败：${String(error)}`, fallbackConversationId);
       }
     }
   }
 
-  async function refreshDetailBestEffort(projectId: number, operation: string) {
+  async function refreshDetailBestEffort(projectId: number, operation: string, showError = () => true) {
     try {
       await refreshDetail(projectId);
     } catch (err) {
-      setError(`${operation}已完成，但详情刷新失败：${String(err)}`);
+      if (activeProjectRequestRef.current === projectId && showError()) {
+        setError(`${operation}已完成，但详情刷新失败：${String(err)}`);
+      }
     }
   }
 
@@ -2684,6 +2843,7 @@ export function BookStudioWorkspace() {
     const currentBody = (activeSurface === "workbench" ? rememberedChapterArtifact(chapter.id) : null)
       ?? resolveChapterBody(detail, chapter);
     setSelectedChapterId(chapter.id);
+    selectedChapterIdRef.current = chapter.id;
     setSelectedStage(stage ?? artifactStageOr(currentBody?.stage, "draft"));
     setSelectedArtifactId(stage ? null : currentBody?.id ?? null);
   }
@@ -2696,6 +2856,14 @@ export function BookStudioWorkspace() {
     setSelectedStage(artifactStageOr(body?.stage, "draft"));
     setSelectedArtifactId(body?.id ?? null);
     switchContentSurface("official");
+  }
+
+  async function generateStoryChronology() {
+    if (!detail) return;
+    await runTask("生成故事时间线", async () => {
+      await api.generateStoryChronology(detail.project.id);
+      await refreshDetailBestEffort(detail.project.id, "故事时间线更新");
+    });
   }
 
   async function rebuildLibraryIndex() {
@@ -2951,7 +3119,7 @@ export function BookStudioWorkspace() {
     const confirmed = await confirmAction({
       title: "删除章节",
       message: `确定删除“${chapterTitle}”吗？`,
-      detail: "该章节的正文、试读、修订稿和运行记录都会一起删除。",
+      detail: "该章节的正文、试读、修订稿和运行记录都会一起删除。若有 Agent 正在处理此章，请先停止或等待任务结束。",
       confirmLabel: "删除",
       danger: true,
     });
@@ -3052,7 +3220,7 @@ export function BookStudioWorkspace() {
       return false;
     }
     if (orchestratorRunIsActive) {
-      showNotice("主 Agent 仍在处理上一条消息", "warn");
+      showNotice("Agent 仍在处理上一条消息", "warn");
       return false;
     }
     if (runtime.streamingRun) {
@@ -3077,13 +3245,15 @@ export function BookStudioWorkspace() {
     const result = await runTask("主 Agent", async () => {
       const response = await api.startOrchestratorTurn({
         project_id: detail.project.id,
-        chapter_id: selectedChapterId,
+        chapter_id: options.lockedChapterId ?? selectedChapterId,
+        chapter_id_locked: options.lockedChapterId != null,
         message: prompt,
         stage: options.stage ?? selectedStage,
         source_artifact_id: options.sourceArtifactId ?? null,
         story_architect_mode: options.storyArchitectMode ?? null,
         reference_selection: options.referenceSelection ?? activeReferenceSelection,
         conversation_id: conversationId,
+        mode: agentMode,
       });
       if (response.parent_run) {
         activeAgentRunIdRef.current = response.parent_run.id;
@@ -3095,36 +3265,66 @@ export function BookStudioWorkspace() {
         setRuntimeLastAgentRun(conversationId, null);
         watchOrchestratorRun(response.parent_run.id);
       }
-      void renameAutoTitledConversation(conversationId, prompt);
-      setRuntimeDraft(conversationId, "");
+      if (!activeConversations.find((item) => item.id === conversationId)?.title_generation_attempted) {
+        void generateConversationTitle(conversationId, agentMode);
+      }
+      updateConversationRuntime(conversationId, (current) =>
+        current.draft === runtime.draft && current.revisionTarget === runtime.revisionTarget
+          ? { draft: "", revisionTarget: null }
+          : {},
+      );
       return response;
     });
     return result != null;
   }
 
-  /** 自动命名的会话在第一次发言后改成这句话的摘要，方便多会话并行时分辨。 */
-  async function renameAutoTitledConversation(conversationId: number, prompt: string) {
+  /** 首次提交后由当前模式对应的 Agent 命名；失败不影响已经启动的会话轮次。 */
+  async function generateConversationTitle(conversationId: number, mode: AgentMode) {
     if (!selectedProjectId) return;
-    const conversation = conversations.find((item) => item.id === conversationId);
-    if (!conversation || !/^会话 \d+$/.test(conversation.title)) return;
-    const title = prompt.replace(/\s+/g, " ").slice(0, 18) || conversation.title;
+    const conversation = activeConversations.find((item) => item.id === conversationId);
+    if (!conversation || conversation.title_generation_attempted) return;
     try {
-      const renamed = await api.renameConversation(selectedProjectId, conversationId, title);
-      setConversations((current) => current.map((item) => (item.id === conversationId ? renamed : item)));
+      const named = await api.generateConversationTitle(selectedProjectId, conversationId, mode);
+      setActiveConversations((current) => current.map((item) => (item.id === conversationId ? named : item)));
+      setArchivedConversations((current) => current.map((item) => (item.id === conversationId ? named : item)));
     } catch {
-      // 改名失败不影响会话本身，继续用原标题。
+      // 标题失败保留占位标题，不影响刚刚提交的 Agent 轮次。
+      const markAttempted = (current: Conversation[]) => current.map((item) =>
+        item.id === conversationId ? { ...item, title_generation_attempted: true } : item,
+      );
+      setActiveConversations(markAttempted);
+      setArchivedConversations(markAttempted);
     }
   }
 
   function submitAssistantPrompt() {
-    const revisionOptions = chapterFlow?.state === "needs_revision" && chapterFlow.reviewArtifact
-      ? { sourceArtifactId: chapterFlow.reviewArtifact.id, stage: "revision" as const }
-      : {};
-    void submitAssistantMessage(runtime.draft, revisionOptions);
+    const target = runtime.revisionTarget;
+    void submitAssistantMessage(runtime.draft, target
+      ? { sourceArtifactId: target.reportId, lockedChapterId: target.chapterId, stage: "revision" }
+      : {});
   }
 
-  function openCandidatePanel() {
-    document.querySelector(".chapter-candidate-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  function openRunArtifact(artifact: Artifact) {
+    if (activeProjectRequestRef.current !== artifact.project_id || artifact.chapter_id == null) return;
+    const stage = asStage(artifact.stage);
+    if (!stage) return;
+    selectedChapterIdRef.current = artifact.chapter_id;
+    setSelectedChapterId(artifact.chapter_id);
+    setSelectedStage(stage);
+    setSelectedArtifactId(artifact.id);
+    switchContentSurface("workbench");
+  }
+
+  function insertReviewInstructions() {
+    if (!selectedArtifact || selectedArtifact.chapter_id == null || !selectedReviewIssues.length) return;
+    const instructions = formatReviewInstructions(selectedReviewIssues);
+    const target = { chapterId: selectedArtifact.chapter_id, reportId: selectedArtifact.id };
+    updateConversationRuntime(activeConversationId, (current) => {
+      if (current.revisionTarget?.reportId === target.reportId) return {};
+      const draft = current.draft.trim() ? `${current.draft}\n\n${instructions}` : instructions;
+      return { draft, revisionTarget: target };
+    });
+    assistantInputRef.current?.focus();
   }
 
   async function runAgent(
@@ -3135,11 +3335,12 @@ export function BookStudioWorkspace() {
     if (stage === "setting" || stage === "outline" || stage === "characters") {
       return runStoryArchitect(architectModeByStage[stage]);
     }
+    if (!selectedChapter) return;
     switchContentSurface("workbench");
     const chapterTitle = selectedChapter
       ? `第 ${selectedChapter.chapter_no} 章《${selectedChapter.title}》`
       : "当前章节";
-    const prompt = buildChapterAgentPrompt(detail.project.title, chapterTitle, stage, runtime.draft);
+    const prompt = buildChapterAgentPrompt(detail.project.title, chapterTitle, stage, runtime.draft, agentMode);
     const sourceArtifactId = sourceArtifactIdOverride !== undefined
       ? sourceArtifactIdOverride
       : stage === "review"
@@ -3148,7 +3349,7 @@ export function BookStudioWorkspace() {
           && ["draft", "revision", "review"].includes(selectedArtifact.stage)
           ? selectedArtifact.id
           : null;
-    return submitAssistantMessage(prompt, { sourceArtifactId, stage });
+    return submitAssistantMessage(prompt, { sourceArtifactId, stage, lockedChapterId: selectedChapter.id });
   }
 
   function appendManualInstruction(prompt: string, extraInstruction = runtime.draft) {
@@ -3157,7 +3358,7 @@ export function BookStudioWorkspace() {
   }
 
   function preparePlanMessage(prompt: string) {
-    setRuntimeDraft(activeConversationId, prompt);
+    updateConversationRuntime(activeConversationId, { draft: prompt, revisionTarget: null });
     setRuntimeSelectedSubagentRunId(activeConversationId, null);
     assistantInputRef.current?.focus();
     showNotice("消息已填入主 Agent 输入框，可编辑后发送");
@@ -3165,23 +3366,38 @@ export function BookStudioWorkspace() {
 
   // ---------- 会话操作 ----------
 
+  async function refreshArchivedConversations(projectId = selectedProjectId) {
+    if (projectId == null) return;
+    try {
+      const archived = await api.listArchivedConversations(projectId);
+      if (!isCurrentConversationProject(projectId, activeProjectRequestRef.current)) return;
+      setArchivedConversations(archived);
+    } catch (err) {
+      if (isCurrentConversationProject(projectId, activeProjectRequestRef.current)) setError(String(err));
+    }
+  }
+
+  function toggleConversationHistory() {
+    if (assistantPanelView === "history") {
+      setAssistantPanelView("chat");
+      return;
+    }
+    setAssistantPanelView("history");
+    void refreshArchivedConversations();
+  }
+
   async function createNewConversation() {
     if (!selectedProjectId || creatingConversationRef.current) return;
     creatingConversationRef.current = true;
     try {
-      // 取最小可用编号，而不是最大编号+1：否则删掉「会话 1」后编号只增不减，
-      // 永远回不到 1。也不能用数量+1，那会在删除中间项后与现有标签重名。
-      const usedIndexes = new Set<number>();
-      conversations.forEach((item) => {
-        const match = /^会话 (\d+)$/.exec(item.title);
-        if (match) usedIndexes.add(Number(match[1]));
-      });
-      let nextIndex = 1;
-      while (usedIndexes.has(nextIndex)) nextIndex += 1;
-      const created = await api.createConversation(selectedProjectId, `会话 ${nextIndex}`);
-      setConversations((current) => [...current, created]);
+      const projectId = selectedProjectId;
+      const created = await api.createConversation(projectId);
+      if (!isCurrentConversationProject(projectId, activeProjectRequestRef.current)) return;
+      setActiveConversations((current) => [...current, created].sort((left, right) => left.id - right.id));
+      activeConversationIdRef.current = created.id;
       setActiveConversationId(created.id);
-      showNotice("已新建会话，可并行发送消息");
+      setAssistantPanelView("chat");
+      showNotice("已新建会话");
     } catch (err) {
       setError(String(err));
     } finally {
@@ -3190,8 +3406,10 @@ export function BookStudioWorkspace() {
   }
 
   async function removeConversation(conversationId: number) {
-    if (!selectedProjectId || conversations.length <= 1) return;
-    const target = conversations.find((item) => item.id === conversationId);
+    if (!selectedProjectId || deletingConversationIdsRef.current.has(conversationId)) return;
+    const projectId = selectedProjectId;
+    const target = activeConversations.find((item) => item.id === conversationId)
+      ?? archivedConversations.find((item) => item.id === conversationId);
     if (!target) return;
     const confirmed = await confirmAction({
       title: "删除会话",
@@ -3201,33 +3419,103 @@ export function BookStudioWorkspace() {
       danger: true,
     });
     if (!confirmed) return;
+    if (deletingConversationIdsRef.current.has(conversationId)) return;
+    deletingConversationIdsRef.current.add(conversationId);
+    setDeletingConversationIds((current) => current.includes(conversationId) ? current : [...current, conversationId]);
     try {
-      // 会话还在跑时直接删库会让运行继续往已删除的 run 写事件而报错，
-      // 先请求取消，再删除。
-      const runningRunId = conversationRuntimes[conversationId]?.parentRunId ?? null;
-      if (runningRunId != null && conversationIsBusy(conversationId)) {
-        await api.cancelAgentRun(runningRunId).catch(() => null);
-      }
-      await api.deleteConversation(selectedProjectId, conversationId);
-      setConversations((current) => current.filter((item) => item.id !== conversationId));
+      await stopAndDeleteConversation(
+        () => api.listActiveConversationRunIds(projectId, conversationId),
+        (runId) => api.cancelAgentRun(runId),
+        () => api.deleteConversation(projectId, conversationId),
+      );
+      if (!isCurrentConversationProject(projectId, activeProjectRequestRef.current)) return;
+      setActiveConversations((current) => current.filter((item) => item.id !== conversationId));
+      setArchivedConversations((current) => current.filter((item) => item.id !== conversationId));
+      const deletedRunIds = new Set(
+        Object.entries(runConversationRef.current)
+          .filter(([, scopedConversationId]) => scopedConversationId === conversationId)
+          .map(([runId]) => Number(runId)),
+      );
+      for (const runId of deletedRunIds) delete runConversationRef.current[runId];
+      setDelegatedRunEvents((current) => Object.fromEntries(
+        Object.entries(current).filter(([runId]) => !deletedRunIds.has(Number(runId))),
+      ));
+      setRunSummariesById((current) => Object.fromEntries(
+        Object.entries(current).filter(([runId]) => !deletedRunIds.has(Number(runId))),
+      ));
       setConversationRuntimes((current) => {
         const next = { ...current };
         delete next[conversationId];
         return next;
       });
-      if (activeConversationId === conversationId) {
-        const fallback = conversations.find((item) => item.id !== conversationId);
-        setActiveConversationId(fallback?.id ?? null);
+      if (activeConversationIdRef.current === conversationId) {
+        const selection = removeConversationFromOpenTabs(
+          activeConversations,
+          conversationId,
+          activeConversationIdRef.current,
+        );
+        activeConversationIdRef.current = selection.activeConversationId;
+        setActiveConversationId(selection.activeConversationId);
       }
       showNotice(`已删除会话「${target.title}」`);
     } catch (err) {
-      setError(String(err));
+      if (activeProjectRequestRef.current === projectId) setError(String(err));
+    } finally {
+      deletingConversationIdsRef.current.delete(conversationId);
+      setDeletingConversationIds((current) => current.filter((id) => id !== conversationId));
+    }
+  }
+
+  async function archiveConversation(conversationId: number) {
+    if (!selectedProjectId) return;
+    const projectId = selectedProjectId;
+    const conversation = activeConversations.find((item) => item.id === conversationId);
+    if (!conversation) return;
+    try {
+      const archived = await api.archiveConversation(projectId, conversationId);
+      if (!isCurrentConversationProject(projectId, activeProjectRequestRef.current)) return;
+      setActiveConversations((current) => current.filter((item) => item.id !== conversationId));
+      setArchivedConversations((current) => [
+        archived,
+        ...current.filter((item) => item.id !== conversationId),
+      ]);
+      if (activeConversationIdRef.current === conversationId) {
+        const selection = removeConversationFromOpenTabs(
+          activeConversations,
+          conversationId,
+          activeConversationIdRef.current,
+        );
+        activeConversationIdRef.current = selection.activeConversationId;
+        setActiveConversationId(selection.activeConversationId);
+      }
+      showNotice(`已归档会话「${conversation.title}」`);
+    } catch (err) {
+      if (isCurrentConversationProject(projectId, activeProjectRequestRef.current)) setError(String(err));
+    }
+  }
+
+  async function restoreArchivedConversation(conversationId: number) {
+    if (!selectedProjectId) return;
+    const projectId = selectedProjectId;
+    try {
+      const restored = await api.restoreConversation(projectId, conversationId);
+      if (!isCurrentConversationProject(projectId, activeProjectRequestRef.current)) return;
+      setArchivedConversations((current) => current.filter((item) => item.id !== conversationId));
+      setActiveConversations((current) => [...current.filter((item) => item.id !== conversationId), restored]
+        .sort((left, right) => left.id - right.id));
+      activeConversationIdRef.current = restored.id;
+      setActiveConversationId(restored.id);
+      setAssistantPanelView("chat");
+    } catch (err) {
+      if (isCurrentConversationProject(projectId, activeProjectRequestRef.current)) setError(String(err));
     }
   }
 
   function switchConversation(conversationId: number) {
     if (conversationId === activeConversationId) return;
+    activeConversationIdRef.current = conversationId;
     setActiveConversationId(conversationId);
+    setAssistantPanelView("chat");
     assistantStickToBottomRef.current = true;
     mainFeedScrollTopRef.current = null;
   }
@@ -3580,6 +3868,7 @@ export function BookStudioWorkspace() {
     const confirmed = await confirmAction({
       title: "删除版本",
       message: `确定删除 ${selectedArtifact.title} · v${selectedArtifact.version} 吗？`,
+      detail: "该书或章节有 Agent 正在使用相关资料时，需等任务结束后才能删除。",
       confirmLabel: "删除",
       danger: true,
     });
@@ -3600,7 +3889,7 @@ export function BookStudioWorkspace() {
     const confirmed = await confirmAction({
       title: "清理历史版本",
       message: `确定清理《${selectedChapter.title}》的历史版本吗？`,
-      detail: "保留正文和选中的版本，删除其余草稿、试读报告和修订稿。",
+      detail: "保留正文和选中的版本，删除其余草稿、试读报告和修订稿。章节 Agent 任务结束后才能清理。",
       confirmLabel: "清理",
       danger: true,
     });
@@ -3832,16 +4121,6 @@ export function BookStudioWorkspace() {
     if (unit === "score") return `${Math.round(value)}`;
     return `${Math.round(value)}`;
   }
-
-  useEffect(() => {
-    if (!selectedArtifact || selectedArtifact.stage !== "review" || selectedReviewIssues.length === 0) return;
-    const reviewKey = `${selectedProjectId ?? "project"}:${selectedArtifact.id}`;
-    if (autoFilledReviewArtifactRef.current === reviewKey) return;
-
-    autoFilledReviewArtifactRef.current = reviewKey;
-    setRuntimeDraft(activeConversationId, formatReviewInstructions(selectedReviewIssues));
-    assistantInputRef.current?.focus();
-  }, [selectedArtifact, selectedProjectId, selectedReviewIssues]);
 
   useEffect(() => {
     if (!bookMenuOpen) return;
@@ -4237,6 +4516,14 @@ export function BookStudioWorkspace() {
               selectedEntity={selectedLibraryEntity}
               currentFacts={selectedEntityCurrentFacts}
               timeline={selectedEntityTimeline}
+              timelineView={memoryFocus === "events" || memoryFocus === "character-timeline" ? timelineViews[memoryFocus] : "chapter"}
+              chronology={detail?.story_chronology}
+              onSelectTimelineView={(view) => {
+                if (memoryFocus === "events" || memoryFocus === "character-timeline") {
+                  setTimelineViews((views) => ({ ...views, [memoryFocus]: view }));
+                }
+              }}
+              onGenerateChronology={generateStoryChronology}
               onRebuild={rebuildLibraryIndex}
               onSelectFocus={(focus) => {
                 if (focus === memoryFocus) return;
@@ -4626,9 +4913,13 @@ export function BookStudioWorkspace() {
                 {isChapterWorkbench && chapterFlow ? (
                   <>
                     {chapterFlow.state === "needs_revision" ? (
-                      <div className="chapter-agent-handoff" role="status">
-                        <MessageSquare size={14} /> 修订建议已填入 Agent
-                      </div>
+                      <button
+                        className="btn-primary chapter-primary-action"
+                        onClick={insertReviewInstructions}
+                        disabled={activeConversationId == null || runtime.revisionTarget != null}
+                      >
+                        <MessageSquare size={14} /> {chapterFlow.actionLabel}
+                      </button>
                     ) : (
                       <button
                         className="btn-primary chapter-primary-action"
@@ -4824,9 +5115,12 @@ export function BookStudioWorkspace() {
                     <p><b>建议：</b>{issue.suggestion}</p>
                 </section>
               )) : (
-                <div className="empty-state compact">结果非结构化，显示原文</div>
+                <div className="empty-state compact">未列出有可核对引文的试读问题。</div>
               )}
             </div>
+            )}
+            {reviewLedger.ledger_status === "unavailable" && (
+              <p className="empty-inline">本次状态账本核对未完成，试读意见已保留。</p>
             )}
             {selectedArtifact?.stage === "review" &&
               ledgerContinuityReport &&
@@ -4880,62 +5174,64 @@ export function BookStudioWorkspace() {
                 <div className="assistant-workspace-avatar"><Sparkles size={15} /></div>
                 <div>
                   <strong>Agent 工作区</strong>
-                  <span className="assistant-agent-role">主 Agent · 对话与任务编排</span>
+                  <span className="assistant-agent-role">
+                    {agentMode === "solo" ? "单智能体 · 全流程" : "主 Agent · 编排"}
+                  </span>
                 </div>
+              </div>
+              <div className="assistant-mode-switch" role="radiogroup" aria-label="Agent 模式">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={agentMode === "squad"}
+                  className={agentMode === "squad" ? "is-active" : ""}
+                  onClick={() => updateAgentMode("squad")}
+                >
+                  小队
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={agentMode === "solo"}
+                  className={agentMode === "solo" ? "is-active" : ""}
+                  onClick={() => updateAgentMode("solo")}
+                >
+                  单智能体
+                </button>
               </div>
             </header>
 
-            {/* 多会话并行：每个标签是一条独立对话，可同时在跑。 */}
-            <div className="assistant-conversation-tabs" role="tablist" aria-label="会话列表">
-              {conversations.map((conversation) => {
-                const isActive = conversation.id === activeConversationId;
-                const isBusy = conversationIsBusy(conversation.id);
-                return (
-                  <div
-                    key={conversation.id}
-                    className={`assistant-conversation-tab${isActive ? " is-active" : ""}`}
-                  >
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={isActive}
-                      title={conversation.title}
-                      onClick={() => switchConversation(conversation.id)}
-                    >
-                      {isBusy && <Loader2 size={12} className="spin" />}
-                      <span className="assistant-conversation-tab-title">{conversation.title}</span>
-                    </button>
-                    {conversations.length > 1 && (
-                      <button
-                        type="button"
-                        className="assistant-conversation-close"
-                        title="删除会话"
-                        aria-label={`删除会话 ${conversation.title}`}
-                        onClick={() => void removeConversation(conversation.id)}
-                      >
-                        <X size={11} />
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-              <button
-                type="button"
-                className="assistant-conversation-add"
-                title="新建会话"
-                aria-label="新建会话"
-                onClick={() => void createNewConversation()}
-              >
-                <Plus size={13} />
-              </button>
-            </div>
+            <ConversationNavigation
+              activeConversations={activeConversations}
+              archivedConversations={archivedConversations}
+              activeConversationId={activeConversationId}
+              view={assistantPanelView}
+              deletingConversationIds={deletingConversationIds}
+              isBusy={conversationIsBusy}
+              onCreate={() => void createNewConversation()}
+              onSelect={switchConversation}
+              onArchive={(conversationId) => void archiveConversation(conversationId)}
+              onToggleHistory={toggleConversationHistory}
+              onOpenArchived={(conversationId) => void restoreArchivedConversation(conversationId)}
+              onDeleteArchived={(conversationId) => void removeConversation(conversationId)}
+            />
 
+            {assistantPanelView === "chat" ? (
+            <div className="assistant-conversation-chat">
             <div
               ref={assistantFeedRef}
               className={`assistant-chat-feed${runtime.selectedSubagentRunId != null ? " assistant-chat-feed-subagent" : ""}`}
               onScroll={handleAssistantFeedScroll}
             >
-              {assistantFeedItems.length === 0 && runtime.selectedSubagentRunId == null && (
+              {activeConversationId == null ? (
+                <div className="assistant-conversation-empty-state">
+                  <strong>尚无会话</strong>
+                  <span>点击右上角加号创建会话后即可开始聊天。</span>
+                  <button type="button" onClick={() => void createNewConversation()}>
+                    <Plus size={14} /> 新建会话
+                  </button>
+                </div>
+              ) : assistantFeedItems.length === 0 && runtime.selectedSubagentRunId == null && (
                 <article className="assistant-message assistant-message-agent assistant-empty-state">
                   <div className="assistant-message-body">
                     <div className="assistant-message-meta"><strong>Book Agent</strong><span>准备好了</span></div>
@@ -4961,10 +5257,8 @@ export function BookStudioWorkspace() {
                   onApplyProposal={(proposal) => void applyAgentProposal(proposal)}
                   onRejectProposal={(proposal) => void rejectAgentProposal(proposal)}
                   actionBusy={busy != null}
-                  lastOutputItemId={lastOutputItemId}
-                  liveOutputItemId={liveOutputItemId}
-                  onOpenCandidate={chapterFlow?.bodyArtifact ? openCandidatePanel : undefined}
-                  candidateLabel={chapterFlow?.state === "adopted" ? "查看正文" : "打开候选稿"}
+                  streamingRunId={runtime.streamingRun?.id}
+                  onOpenArtifact={openRunArtifact}
                 />
               )}
 
@@ -5011,6 +5305,7 @@ export function BookStudioWorkspace() {
                     onApplyProposal={(proposal) => void applyAgentProposal(proposal)}
                     onRejectProposal={(proposal) => void rejectAgentProposal(proposal)}
                     actionBusy={busy != null}
+                    onOpenArtifact={openRunArtifact}
                   />
                   <AssistantChatLoading active={Boolean(runtime.streamingRun) && !selectedSubagentTerminal} />
                 </>
@@ -5020,15 +5315,32 @@ export function BookStudioWorkspace() {
 
             <div className="assistant-composer-dock">
             <div className="assistant-composer">
+              {runtime.revisionTarget && (
+                <div className="chapter-agent-handoff">
+                  <span>修订目标 · {detail?.chapters.find((chapter) => chapter.id === runtime.revisionTarget?.chapterId)?.title ?? "指定章节"}</span>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    aria-label="解除修订目标"
+                    title="解除修订目标"
+                    onClick={() => updateConversationRuntime(activeConversationId, { revisionTarget: null })}
+                  ><X size={13} /></button>
+                </div>
+              )}
               <textarea
                 ref={assistantInputRef}
                 className="assistant-chat-input"
                 rows={3}
                 value={runtime.draft}
+                disabled={activeConversationId == null}
                 placeholder={selectedBookArtifactCanIterate ? "告诉 Agent 只改哪里，其他内容保持不变…" : "今天帮你推进什么？"}
                 onChange={(event) => setRuntimeDraft(activeConversationId, event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key !== "Enter") return;
+                  if (shouldIgnoreAssistantEnter({
+                    isComposing: event.nativeEvent.isComposing,
+                    keyCode: event.nativeEvent.keyCode,
+                  })) return;
                   // Shift/Alt+Enter 交给 textarea 插入换行；Enter 与 Ctrl/Cmd+Enter 发送。
                   if (event.shiftKey || event.altKey) return;
                   event.preventDefault();
@@ -5050,10 +5362,10 @@ export function BookStudioWorkspace() {
                   </button>
                   <span className="assistant-composer-context-label">
                     <Sparkles size={12} />
-                    <span className="assistant-ellipsis-text">{agentCatalog.find((agent) => agent.stage === selectedStage)?.name ?? "主 Agent"}</span>
+                    <span className="assistant-ellipsis-text">{activeAgent?.name ?? (agentMode === "solo" ? "单智能体" : "主 Agent")}</span>
                   </span>
-                  <span className="assistant-composer-model" title={settings.model || "默认模型"}>
-                    {compactAssistantModelName(settings.model || "默认模型")}
+                  <span className="assistant-composer-model" title={orchestratorModel}>
+                    {compactAssistantModelName(orchestratorModel)}
                   </span>
                 </div>
                 {/* 停止按钮就地替换发送按钮：和 ZCode 一致，运行中在右下角就能停，
@@ -5076,7 +5388,7 @@ export function BookStudioWorkspace() {
                     type="button"
                     className={`assistant-send-button${busy === "主 Agent" ? " is-busy" : ""}`}
                     onClick={submitAssistantPrompt}
-                    disabled={!detail || !runtime.draft.trim() || Boolean(busy)}
+                    disabled={activeConversationId == null || !detail || !runtime.draft.trim() || Boolean(busy)}
                     title={busy === "主 Agent" ? "执行中" : "发送"}
                     aria-label={busy === "主 Agent" ? "执行中" : "发送"}
                   >
@@ -5528,6 +5840,8 @@ export function BookStudioWorkspace() {
               </div>
             </details>
             </div>
+            </div>
+            ) : null}
           </aside>
           </>
           )}
@@ -5578,7 +5892,7 @@ export function BookStudioWorkspace() {
             </header>
             <div className="modal-body">
               <p>确定删除《{projectPendingDeletion.title}》吗？</p>
-              <p className="project-delete-warning">该书籍的章节、产物和记录都会一并删除，且无法恢复。</p>
+              <p className="project-delete-warning">该书籍的章节、产物和记录都会一并删除，且无法恢复。若有 Agent 任务正在运行，请先停止或等待任务结束。</p>
             </div>
             <footer className="modal-footer">
               <button onClick={() => setProjectPendingDeletion(null)} disabled={Boolean(busy)}>取消</button>

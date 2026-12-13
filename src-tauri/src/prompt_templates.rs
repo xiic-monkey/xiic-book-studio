@@ -7,6 +7,7 @@ pub const DEFAULT_PROMPT_VERSION: &str = "v2";
 
 pub const BUILTIN_AGENT_KEYS: &[&str] = &[
     "orchestrator",
+    "solo",
     "story_architect",
     "draft",
     "review",
@@ -28,6 +29,7 @@ pub fn default_prompt(agent_key: &str) -> Option<&'static str> {
     Some(
         match agent_key {
             "orchestrator" => include_str!("../prompts/v2/orchestrator.md"),
+            "solo" => include_str!("../prompts/v2/solo.md"),
             "story_architect" => include_str!("../prompts/v2/story_architect.md"),
             "draft" => include_str!("../prompts/v2/draft.md"),
             "review" => include_str!("../prompts/v2/review.md"),
@@ -73,12 +75,33 @@ mod tests {
     }
 
     #[test]
-    fn builtin_agent_registry_has_sixteen_unique_keys() {
+    fn builtin_agent_registry_has_seventeen_unique_keys() {
         let keys = BUILTIN_AGENT_KEYS
             .iter()
             .collect::<std::collections::HashSet<_>>();
-        assert_eq!(BUILTIN_AGENT_KEYS.len(), 16);
+        assert_eq!(BUILTIN_AGENT_KEYS.len(), 17);
         assert_eq!(keys.len(), BUILTIN_AGENT_KEYS.len());
+    }
+
+    /// 单智能体的提示词必须同时给出规划段和执行段：
+    /// 规划段决定任务类型，执行段只声明身份，实际角色契约由运行时拼在后面。
+    #[test]
+    fn solo_prompt_declares_both_variants() {
+        let prompt = require_default_prompt("solo").unwrap();
+        assert!(prompt.contains("<!-- variant:plan -->"));
+        assert!(prompt.contains("<!-- variant:role -->"));
+        for fragment in [
+            "只输出一个 JSON 对象",
+            "kind",
+            "task_type",
+            "story_architect_mode",
+            "depends_on",
+        ] {
+            assert!(
+                prompt.contains(fragment),
+                "missing solo prompt fragment: {fragment}"
+            );
+        }
     }
 
     #[test]
@@ -113,6 +136,7 @@ mod tests {
     fn builtin_prompt_contracts_live_in_prompt_templates() {
         let anchors: &[(&str, &[&str])] = &[
             ("orchestrator", &["只输出一个 JSON 对象", "kind"]),
+            ("solo", &["只输出一个 JSON 对象", "kind"]),
             ("story_architect", &["Canon"]),
             ("draft", &["只输出正文", "资料汇总"]),
             (
@@ -187,8 +211,8 @@ mod tests {
     #[test]
     fn builtin_prompts_stay_free_of_genre_specific_props() {
         let genre_props = [
-            "信物", "封印", "阵法", "丹炉", "丹药", "禁制", "灵物", "炼化", "血脉", "修炼",
-            "炼药", "令牌", "修为",
+            "信物", "封印", "阵法", "丹炉", "丹药", "禁制", "灵物", "炼化", "血脉", "修炼", "炼药",
+            "令牌", "修为",
         ];
         for key in BUILTIN_AGENT_KEYS {
             let prompt = require_default_prompt(key).unwrap();

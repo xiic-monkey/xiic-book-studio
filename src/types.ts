@@ -21,6 +21,8 @@ export type {
   OrchestratorTurnResponse,
   ProviderCapabilities,
   ProjectWorkspace,
+  StoryChronology,
+  StoryChronologyEntry,
   RunEvent,
   ToolInvocation,
   ToolKind,
@@ -29,6 +31,14 @@ export type {
 } from "./generated/v2-contracts";
 
 export type Stage = "setting" | "outline" | "characters" | "draft" | "review" | "revision";
+
+/**
+ * Agent 运行模式。
+ *
+ * - `squad`：小队模式。主 Agent 负责对话与编排，专业子 Agent 各自执行。
+ * - `solo`：单智能体模式。一个 Agent 规划并亲自执行架构、写作、试读与修订。
+ */
+export type AgentMode = "squad" | "solo";
 
 export const STAGE_VALUES: Stage[] = [
   "setting",

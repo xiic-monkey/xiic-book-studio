@@ -196,6 +196,50 @@ describe("buildAssistantTimeline 的过程行", () => {
   });
 });
 
+describe("单智能体模式", () => {
+  it("每一步写成流里的一行说明，不画成子 Agent 任务行", () => {
+    const items = buildAssistantTimeline([
+      event({ run_id: 1, stage: "orchestrator", kind: "started", sequence: 1 }),
+      event({
+        run_id: 8,
+        stage: "draft",
+        parent_run_id: 1,
+        kind: "started",
+        sequence: 1,
+        agent_key: "solo",
+        task_title: "写第三章",
+      }),
+    ]);
+    expect(items.some((item) => item.kind === "subagent")).toBe(false);
+    const narration = items.find((item) => item.kind === "narration");
+    expect(narration?.kind === "narration" && narration.content).toBe("以「章节写作」角色执行：写第三章");
+  });
+
+  it("步骤正文折叠，不整篇糊在聊天里", () => {
+    const items = buildAssistantTimeline([
+      event({
+        run_id: 8,
+        stage: "draft",
+        parent_run_id: 1,
+        kind: "output_delta",
+        sequence: 2,
+        delta: "整章候选稿正文……",
+        status: "running",
+      }),
+    ]);
+    const output = items.find((item) => item.kind === "output");
+    expect(output?.kind === "output" && output.folded).toBe(true);
+  });
+
+  it("主 Agent 自己的回复不受折叠影响", () => {
+    const items = buildAssistantTimeline([
+      event({ run_id: 1, stage: "orchestrator", kind: "output_delta", sequence: 2, delta: "已完成。", status: "running" }),
+    ]);
+    const output = items.find((item) => item.kind === "output");
+    expect(output?.kind === "output" && output.folded).toBe(false);
+  });
+});
+
 describe("计划与工具的派生文案", () => {
   it("planProgressLabel 单独点出异常任务", () => {
     const tasks = parsePlanSnapshot(planDelta([

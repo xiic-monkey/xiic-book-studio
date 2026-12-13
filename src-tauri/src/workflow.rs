@@ -89,6 +89,13 @@ fn review_evidence_corpus(
             parts.push(artifact.content);
         }
     }
+    for card in state
+        .list_canon_entries(project_id)?
+        .into_iter()
+        .filter(|card| card.status == "approved")
+    {
+        parts.push(format!("{}\n{}", card.title, card.content));
+    }
     if let Some(chapter_id) = chapter_id {
         if let Some(current) = state.ensure_chapter(project_id, Some(chapter_id))? {
             for chapter in state
@@ -497,10 +504,36 @@ fn constrain_review_issues(issues: Vec<ReviewIssue>, evidence_corpus: &str) -> V
         .collect()
 }
 
-fn model_issue_duplicates_ledger_check(issue: &ReviewIssue) -> bool {
+fn is_ledger_state_issue(issue: &ReviewIssue) -> bool {
     ["物件状态", "资源状态", "伤势状态", "禁制状态", "状态账本"]
         .iter()
         .any(|kind| issue.issue_type.contains(kind))
+}
+
+fn ledger_covers_model_issue(
+    issue: &ReviewIssue,
+    report: &crate::models::LedgerContinuityReport,
+) -> bool {
+    if !is_ledger_state_issue(issue) {
+        return false;
+    }
+    let evidence = normalize_evidence_text(&issue.evidence_quote);
+    report.issues.iter().any(|ledger_issue| {
+        let entity = normalize_evidence_text(&ledger_issue.entity_label);
+        let candidate = bounded_evidence_quote(&ledger_issue.candidate_quote);
+        let candidate_normalized = normalize_evidence_text(&candidate);
+        let source = normalize_evidence_text(&ledger_issue.source_quote);
+        let action = normalize_evidence_text(&issue.action_evidence_quote);
+        !entity.is_empty()
+            && (8..=80).contains(&candidate_normalized.chars().count())
+            && (8..=80).contains(&evidence.chars().count())
+            && (candidate_normalized.contains(&evidence)
+                || evidence.contains(&candidate_normalized))
+            && (evidence.contains(&entity)
+                || (normalize_evidence_text(&issue.location).contains(&entity)
+                    && action.chars().count() >= 8
+                    && source.contains(&action)))
+    })
 }
 
 fn ledger_review_issues(
@@ -583,7 +616,7 @@ pub async fn run_agent_step(
     state: &AppState,
     input: RunAgentRequest,
 ) -> AppResult<AgentStepResult> {
-    run_agent_step_impl(state, input, None, None, true).await
+    run_agent_step_impl(state, input, None, None, None, true).await
 }
 
 pub(crate) async fn run_agent_step_from_run(
@@ -591,8 +624,17 @@ pub(crate) async fn run_agent_step_from_run(
     input: RunAgentRequest,
     existing_run: WorkflowRun,
     agent: Agent,
+    source_body: Option<Artifact>,
 ) -> AppResult<AgentStepResult> {
-    run_agent_step_impl(state, input, Some(existing_run), Some(agent), false).await
+    run_agent_step_impl(
+        state,
+        input,
+        Some(existing_run),
+        Some(agent),
+        source_body,
+        false,
+    )
+    .await
 }
 
 async fn run_agent_step_impl(
@@ -600,6 +642,7 @@ async fn run_agent_step_impl(
     input: RunAgentRequest,
     existing_run: Option<WorkflowRun>,
     execution_agent: Option<Agent>,
+    prepared_source_body: Option<Artifact>,
     emit_completion: bool,
 ) -> AppResult<AgentStepResult> {
     state.get_project(input.project_id)?;
@@ -661,6 +704,20 @@ async fn run_agent_step_impl(
         input.chapter_id,
         source_artifact.as_ref(),
     )?;
+    let source_body = if prepared_context.is_some() {
+        prepared_source_body
+    } else {
+        resolve_stage_source_body(
+            state,
+            input.project_id,
+            &input.stage,
+            input.chapter_id,
+            source_artifact.as_ref(),
+        )?
+    };
+    if matches!(input.stage, Stage::Review | Stage::Revision) && source_body.is_none() {
+        return Err(AppError::Validation("缺少本次运行的来源正文".to_string()));
+    }
 
     if let Some(instruction) = input.user_instruction.as_deref() {
         if !instruction.trim().is_empty() {
@@ -705,12 +762,9 @@ async fn run_agent_step_impl(
     {
         if let Some(chapter_id) = input.chapter_id {
             // 失败不阻塞写作：ensure_predecessor_memory_auto 记录失败运行供界面提示。
-            let _ = chapter_memory::ensure_predecessor_memory_auto(
-                state,
-                input.project_id,
-                chapter_id,
-            )
-            .await;
+            let _ =
+                chapter_memory::ensure_predecessor_memory_auto(state, input.project_id, chapter_id)
+                    .await;
         }
     }
     if prepared_context.is_none()
@@ -723,7 +777,7 @@ async fn run_agent_step_impl(
         }
     }
     let ledger_report = if has_continuity_check && matches!(input.stage, Stage::Review) {
-        if let Some(artifact) = source_artifact.as_ref() {
+        if let Some(artifact) = source_body.as_ref() {
             match continuity_ledger::check_artifact_continuity(
                 state,
                 crate::models::LedgerContinuityCheckRequest {
@@ -745,17 +799,18 @@ async fn run_agent_step_impl(
     } else {
         None
     };
-    let tool_source = agent_search_source(
-        state,
-        input.project_id,
-        &input.stage,
-        input.chapter_id,
-        input.user_instruction.as_deref(),
-        source_artifact.as_ref(),
-    )?;
     let tool_context = if prepared_context.is_some() || !has_history_context {
         None
     } else if let Some(chapter_id) = input.chapter_id {
+        let tool_source = agent_search_source(
+            state,
+            input.project_id,
+            &input.stage,
+            input.chapter_id,
+            input.user_instruction.as_deref(),
+            source_artifact.as_ref(),
+            source_body.as_ref(),
+        )?;
         match context_search::prepare_tool_context(
             state,
             input.project_id,
@@ -781,15 +836,24 @@ async fn run_agent_step_impl(
     let mut prompt = if let Some(prepared) = prepared_context.as_ref() {
         prepared.prompt.clone()
     } else {
-        build_prompt_for_agent(
+        let project = state.get_project(input.project_id)?;
+        let skills = genre_skill::load_stage_skills(
+            state,
+            &project,
+            &input.stage,
+            &agent.allowed_skill_keys,
+        )?;
+        build_prompt_for_agent_with_skills(
             state,
             input.project_id,
             &input.stage,
             input.chapter_id,
             input.user_instruction.as_deref(),
             source_artifact.as_ref(),
+            source_body.as_ref(),
             tool_context.as_deref(),
             &agent,
+            &skills,
         )?
     };
     if prepared_context.is_none() && has_reference_materials {
@@ -837,7 +901,7 @@ async fn run_agent_step_impl(
             state,
             input.project_id,
             input.chapter_id,
-            source_artifact.as_ref(),
+            source_body.as_ref(),
         )?
     } else {
         String::new()
@@ -846,20 +910,23 @@ async fn run_agent_step_impl(
     let started = Instant::now();
     let mut run = if let Some(run) = existing_run {
         if state.run_cancellation_requested(run.id)? {
-            let cancelled =
-                state.update_workflow_run(run.id, "", "cancelled", Some("用户请求取消"), 0)?;
-            state.insert_run_event(
-                cancelled.id,
-                input.project_id,
-                input.chapter_id,
-                "cancelled",
-                "",
-                "cancelled",
-                Some("用户请求取消"),
-            )?;
+            if emit_completion {
+                state.finish_workflow_run(
+                    run.id,
+                    "",
+                    "cancelled",
+                    Some("用户请求取消"),
+                    0,
+                    None,
+                )?;
+            }
             return Err(AppError::Validation("Agent 运行已取消".to_string()));
         }
-        state.update_workflow_run(run.id, "", "streaming", None, 0)?
+        let run = state.update_workflow_run_progress(run.id, "", "streaming", 0)?;
+        if run.status == "cancellation_requested" {
+            return Err(AppError::Validation("Agent 运行已取消".to_string()));
+        }
+        run
     } else {
         let run = state.insert_workflow_run(
             input.project_id,
@@ -884,22 +951,16 @@ async fn run_agent_step_impl(
     };
     if state.run_cancellation_requested(run.id)? {
         let message = "Agent 运行已取消";
-        state.update_workflow_run(
-            run.id,
-            "",
-            "cancelled",
-            Some(message),
-            started.elapsed().as_millis() as i64,
-        )?;
-        state.insert_run_event(
-            run.id,
-            input.project_id,
-            input.chapter_id,
-            "cancelled",
-            "",
-            "cancelled",
-            Some(message),
-        )?;
+        if emit_completion {
+            state.finish_workflow_run(
+                run.id,
+                "",
+                "cancelled",
+                Some(message),
+                started.elapsed().as_millis() as i64,
+                None,
+            )?;
+        }
         return Err(AppError::Validation(message.to_string()));
     }
     let mut latest_output = String::new();
@@ -917,79 +978,81 @@ async fn run_agent_step_impl(
         None,
     )?;
     let mut on_update = Some(|partial: &str, thinking: &str| -> AppResult<()> {
-                if state.run_cancellation_requested(run.id)? {
-                    return Err(AppError::Validation("Agent 运行已取消".to_string()));
-                }
-                latest_output = partial.to_string();
-                let chars = partial.chars().count();
-                if partial.is_empty()
-                    || chars.saturating_sub(last_persisted_chars) >= 120
-                    || last_persisted_at.elapsed().as_millis() >= 500
-                {
-                    let _ = state.update_workflow_run(
-                        run.id,
-                        partial,
-                        "streaming",
-                        None,
-                        started.elapsed().as_millis() as i64,
-                    )?;
-                    last_persisted_chars = chars;
-                    last_persisted_at = Instant::now();
-                }
-                let output_reset = partial.is_empty() && last_event_chars > 0;
-                let delta = if chars >= last_event_chars {
-                    partial.chars().skip(last_event_chars).collect::<String>()
-                } else {
-                    last_event_chars = 0;
-                    partial.to_string()
-                };
-                if output_reset {
-                    state.insert_run_event(
-                        run.id,
-                        input.project_id,
-                        input.chapter_id,
-                        "output_reset",
-                        "",
-                        "streaming",
-                        None,
-                    )?;
-                }
-                let thinking_chars = thinking.chars().count();
-                let thinking_delta = if thinking_chars >= last_thinking_event_chars {
-                    thinking
-                        .chars()
-                        .skip(last_thinking_event_chars)
-                        .collect::<String>()
-                } else {
-                    last_thinking_event_chars = 0;
-                    thinking.to_string()
-                };
-                if !thinking_delta.is_empty() {
-                    state.insert_run_event(
-                        run.id,
-                        input.project_id,
-                        input.chapter_id,
-                        "thinking_delta",
-                        &thinking_delta,
-                        "thinking",
-                        None,
-                    )?;
-                    last_thinking_event_chars = thinking_chars;
-                }
-                if !delta.is_empty() {
-                    state.insert_run_event(
-                        run.id,
-                        input.project_id,
-                        input.chapter_id,
-                        "output_delta",
-                        &delta,
-                        "streaming",
-                        None,
-                    )?;
-                    last_event_chars = chars;
-                }
-                Ok(())
-            });
+        if state.run_cancellation_requested(run.id)? {
+            return Err(AppError::Validation("Agent 运行已取消".to_string()));
+        }
+        latest_output = partial.to_string();
+        let chars = partial.chars().count();
+        if partial.is_empty()
+            || chars.saturating_sub(last_persisted_chars) >= 120
+            || last_persisted_at.elapsed().as_millis() >= 500
+        {
+            let current = state.update_workflow_run_progress(
+                run.id,
+                partial,
+                "streaming",
+                started.elapsed().as_millis() as i64,
+            )?;
+            if current.status == "cancellation_requested" {
+                return Err(AppError::Validation("Agent 运行已取消".to_string()));
+            }
+            last_persisted_chars = chars;
+            last_persisted_at = Instant::now();
+        }
+        let output_reset = partial.is_empty() && last_event_chars > 0;
+        let delta = if chars >= last_event_chars {
+            partial.chars().skip(last_event_chars).collect::<String>()
+        } else {
+            last_event_chars = 0;
+            partial.to_string()
+        };
+        if output_reset {
+            state.insert_run_event(
+                run.id,
+                input.project_id,
+                input.chapter_id,
+                "output_reset",
+                "",
+                "streaming",
+                None,
+            )?;
+        }
+        let thinking_chars = thinking.chars().count();
+        let thinking_delta = if thinking_chars >= last_thinking_event_chars {
+            thinking
+                .chars()
+                .skip(last_thinking_event_chars)
+                .collect::<String>()
+        } else {
+            last_thinking_event_chars = 0;
+            thinking.to_string()
+        };
+        if !thinking_delta.is_empty() {
+            state.insert_run_event(
+                run.id,
+                input.project_id,
+                input.chapter_id,
+                "thinking_delta",
+                &thinking_delta,
+                "thinking",
+                None,
+            )?;
+            last_thinking_event_chars = thinking_chars;
+        }
+        if !delta.is_empty() {
+            state.insert_run_event(
+                run.id,
+                input.project_id,
+                input.chapter_id,
+                "output_delta",
+                &delta,
+                "streaming",
+                None,
+            )?;
+            last_event_chars = chars;
+        }
+        Ok(())
+    });
     // 试读阶段：结构化问题通过提交型工具交回运行时，模型只用自然语言收尾。
     // 供应商不支持原生工具调用时不下发工具，改走 JSON 数组输出。
     let review_tool_schemas = if review_use_tool_protocol {
@@ -1037,22 +1100,16 @@ async fn run_agent_step_impl(
                 let message = error.to_string();
                 let cancelled = state.run_cancellation_requested(run.id)?;
                 let final_status = if cancelled { "cancelled" } else { "failed" };
-                state.update_workflow_run(
-                    run.id,
-                    &latest_output,
-                    final_status,
-                    Some(&message),
-                    started.elapsed().as_millis() as i64,
-                )?;
-                state.insert_run_event(
-                    run.id,
-                    input.project_id,
-                    input.chapter_id,
-                    final_status,
-                    "",
-                    final_status,
-                    Some(&message),
-                )?;
+                if emit_completion {
+                    state.finish_workflow_run(
+                        run.id,
+                        &latest_output,
+                        final_status,
+                        Some(&message),
+                        started.elapsed().as_millis() as i64,
+                        None,
+                    )?;
+                }
                 return Err(AppError::Validation(message));
             }
             state.insert_run_event(
@@ -1093,13 +1150,15 @@ async fn run_agent_step_impl(
                     )?;
                 }
                 fallback_last_chars = chars;
-                let _ = state.update_workflow_run(
+                let current = state.update_workflow_run_progress(
                     run.id,
                     partial,
                     "streaming",
-                    None,
                     started.elapsed().as_millis() as i64,
                 )?;
+                if current.status == "cancellation_requested" {
+                    return Err(AppError::Validation("Agent 运行已取消".to_string()));
+                }
                 Ok(())
             };
             match ai::complete_chat_streaming(
@@ -1120,22 +1179,16 @@ async fn run_agent_step_impl(
                     let message = fallback_error.to_string();
                     let cancelled = state.run_cancellation_requested(run.id)?;
                     let final_status = if cancelled { "cancelled" } else { "failed" };
-                    state.update_workflow_run(
-                        run.id,
-                        &latest_output,
-                        final_status,
-                        Some(&message),
-                        started.elapsed().as_millis() as i64,
-                    )?;
-                    state.insert_run_event(
-                        run.id,
-                        input.project_id,
-                        input.chapter_id,
-                        final_status,
-                        "",
-                        final_status,
-                        Some(&message),
-                    )?;
+                    if emit_completion {
+                        state.finish_workflow_run(
+                            run.id,
+                            &latest_output,
+                            final_status,
+                            Some(&message),
+                            started.elapsed().as_millis() as i64,
+                            None,
+                        )?;
+                    }
                     return Err(AppError::Validation(message));
                 }
             }
@@ -1144,16 +1197,24 @@ async fn run_agent_step_impl(
     let output = outcome.content.clone();
     let normalized_output = if matches!(input.stage, Stage::Review) {
         let (summary, mut issues) = review_issues_from_outcome(&outcome)?;
-        // Item/resource/injury state is checked by the App ledger against
-        // both exact source quotes. Do not let a prose model overrule that
-        // deterministic result with an unsupported "hard" conflict.
-        issues.retain(|issue| !model_issue_duplicates_ledger_check(issue));
-        issues.extend(ledger_review_issues(ledger_report.as_ref()));
-        let constrained = constrain_review_issues(issues, &review_evidence);
+        let ledger_issues = constrain_review_issues(
+            ledger_review_issues(ledger_report.as_ref()),
+            &review_evidence,
+        );
+        if let Some(report) = ledger_report
+            .as_ref()
+            .filter(|report| ledger_issues.len() == report.issues.len())
+        {
+            issues.retain(|issue| !ledger_covers_model_issue(issue, report));
+        }
+        let mut constrained = constrain_review_issues(issues, &review_evidence);
+        constrained.extend(ledger_issues);
         // 产物同时保留人话总结与结构化问题：人话给读者看，结构化给修订阶段用。
         serde_json::to_string_pretty(&serde_json::json!({
             "summary": summary,
             "issues": constrained,
+            "ledger_status": if ledger_report.is_some() { "checked" } else if has_continuity_check { "unavailable" } else { "disabled" },
+            "ledger_report": ledger_report,
         }))?
     } else if matches!(input.stage, Stage::Draft | Stage::Revision) {
         normalize_story_body_output(&output)
@@ -1166,13 +1227,7 @@ async fn run_agent_step_impl(
         input.stage.as_str(),
         &artifact_title(&input.stage, chapter.as_ref().map(|c| c.chapter_no)),
         &normalized_output,
-        // A trial-reading report must retain the exact candidate it reviewed.
-        // That lets the revision flow work before either artifact is approved.
-        if matches!(input.stage, Stage::Review) {
-            source_artifact.as_ref().map(|artifact| artifact.id)
-        } else {
-            parent_for_stage(state, input.project_id, &input.stage, input.chapter_id)?
-        },
+        source_body.as_ref().map(|artifact| artifact.id),
     )?;
     if has_reference_materials {
         if let Some(warning) = crate::reference::overlap_warning(
@@ -1190,13 +1245,6 @@ async fn run_agent_step_impl(
         }
     }
     state.link_run_artifact(run.id, artifact.id)?;
-    run = state.update_workflow_run(
-        run.id,
-        &normalized_output,
-        "success",
-        None,
-        started.elapsed().as_millis() as i64,
-    )?;
     sync_story_threads_after_generation(state, &artifact)?;
     state.insert_message(
         input.project_id,
@@ -1210,15 +1258,16 @@ async fn run_agent_step_impl(
         ),
     )?;
     if emit_completion {
-        state.insert_run_event(
+        run = state.finish_workflow_run(
             run.id,
-            input.project_id,
-            input.chapter_id,
-            "completed",
-            "",
+            &normalized_output,
             "success",
             None,
+            started.elapsed().as_millis() as i64,
+            None,
         )?;
+    } else {
+        run = state.get_workflow_run_v2(run.id)?;
     }
     Ok(AgentStepResult { artifact, run })
 }
@@ -1950,7 +1999,11 @@ pub async fn review_project_continuity(
     }
     let mut context = project_context(&detail.project);
     append_approved_context(state, input.project_id, &mut context)?;
-    context.push_str(&continuity_review_method_context(state, &detail.project, &review_agent)?);
+    context.push_str(&continuity_review_method_context(
+        state,
+        &detail.project,
+        &review_agent,
+    )?);
     let cache_key = continuity_cache_key(input.project_id, &chapter_inputs, &context)?;
     if let Some(report) =
         find_cached_continuity_report(state, input.project_id, &cache_key, chapter_titles.clone())?
@@ -2274,6 +2327,7 @@ fn agent_search_source(
     chapter_id: Option<i64>,
     user_instruction: Option<&str>,
     source_artifact: Option<&Artifact>,
+    source_body: Option<&Artifact>,
 ) -> AppResult<String> {
     let mut parts = Vec::new();
     match stage {
@@ -2289,18 +2343,12 @@ fn agent_search_source(
             }
         }
         Stage::Review => {
-            if let Some(source) = source_artifact {
+            if let Some(source) = source_body {
                 parts.push(format!("# 待试读正文\n{}", source.content));
-            } else if let Some(chapter_id) = chapter_id {
-                if let Some(source) = state.latest_approved_chapter_body(project_id, chapter_id)? {
-                    parts.push(format!("# 待试读正文\n{}", source.content));
-                }
             }
         }
         Stage::Revision => {
-            if let Some(source) =
-                resolve_revision_source(state, project_id, chapter_id, source_artifact)?
-            {
+            if let Some(source) = source_body {
                 parts.push(format!("# 被修订正文\n{}", source.content));
             }
             if let Some(report) = source_artifact.filter(|artifact| artifact.stage == "review") {
@@ -2389,6 +2437,8 @@ pub(crate) fn build_prompt_for_agent(
 ) -> AppResult<String> {
     let project = state.get_project(project_id)?;
     let skills = genre_skill::load_stage_skills(state, &project, stage, &agent.allowed_skill_keys)?;
+    let source_body =
+        resolve_stage_source_body(state, project_id, stage, chapter_id, source_artifact)?;
     build_prompt_for_agent_with_skills(
         state,
         project_id,
@@ -2396,6 +2446,7 @@ pub(crate) fn build_prompt_for_agent(
         chapter_id,
         user_instruction,
         source_artifact,
+        source_body.as_ref(),
         tool_context,
         agent,
         &skills,
@@ -2409,12 +2460,14 @@ pub(crate) fn build_prompt_for_agent_with_skills(
     chapter_id: Option<i64>,
     user_instruction: Option<&str>,
     source_artifact: Option<&Artifact>,
+    source_body: Option<&Artifact>,
     tool_context: Option<&str>,
     agent: &Agent,
     skills: &genre_skill::StageSkillContext,
 ) -> AppResult<String> {
     let project = state.get_project(project_id)?;
-    let has_history_context = agent.has_tool(agent_tools::SEARCH_STORY) || agent.has_tool(agent_tools::HISTORY_CONTEXT);
+    let has_history_context =
+        agent.has_tool(agent_tools::SEARCH_STORY) || agent.has_tool(agent_tools::HISTORY_CONTEXT);
     let has_chapter_memory = agent.has_tool(agent_tools::CHAPTER_MEMORY);
     let has_continuity_check = agent.has_tool(agent_tools::CONTINUITY_CHECK);
     let has_quality_analysis = agent.has_tool(agent_tools::QUALITY_ANALYSIS);
@@ -2506,20 +2559,11 @@ pub(crate) fn build_prompt_for_agent_with_skills(
         // system prompt（prompts/v2/*.md）；user prompt 只承载运行时数据。
         Stage::Draft => {}
         Stage::Review => {
-            let chapter_id = chapter_id.ok_or_else(|| {
-                AppError::Validation("写作、试读、修订阶段必须选择章节".to_string())
-            })?;
-            let draft = source_artifact.cloned().map(Ok).unwrap_or_else(|| {
-                state
-                    .latest_approved_chapter_body(project_id, chapter_id)?
-                    .ok_or_else(|| {
-                        AppError::Validation(
-                            "请先选择候选稿，或人工通过章节草稿/修订稿".to_string(),
-                        )
-                    })
+            let draft = source_body.ok_or_else(|| {
+                AppError::Validation("请先选择候选稿，或人工通过章节草稿/修订稿".to_string())
             })?;
             let quality_context = if has_quality_analysis {
-                quality_report_for_prompt(&quality::analyze_artifact(&draft))
+                quality_report_for_prompt(&quality::analyze_artifact(draft))
             } else {
                 "当前 Agent 未启用质量分析工具；本次试读不使用本地自动评分，只依据候选稿、已批准资料和人工指令审校。"
                     .to_string()
@@ -2532,15 +2576,16 @@ pub(crate) fn build_prompt_for_agent_with_skills(
             ));
         }
         Stage::Revision => {
-            let source = resolve_revision_source(state, project_id, chapter_id, source_artifact)?
+            let source = source_body
                 .ok_or_else(|| AppError::Validation("没有可修订的章节稿件".to_string()))?;
             let review = if let Some(review) = source_artifact.filter(|artifact| artifact.stage == "review") {
                 Some(review.clone())
             } else {
                 state.approved_artifact(project_id, "review", chapter_id)?
+                    .filter(|report| report.parent_artifact_id == Some(source.id))
             };
             let (quality_context, revision_contract) = if has_quality_analysis {
-                let report = quality::analyze_artifact(&source);
+                let report = quality::analyze_artifact(source);
                 (
                     quality_report_for_prompt(&report),
                     revision_contract_for_prompt(&report),
@@ -2558,7 +2603,7 @@ pub(crate) fn build_prompt_for_agent_with_skills(
                 .map(|artifact| artifact.content.as_str())
                 .unwrap_or("尚无已批准试读报告；请严格依据人工反馈、本地质量信号和连续性修复卡修订。");
             prompt.push_str(&format!(
-                "\n\n# 原稿\n{}\n{}\n\n# 已批准试读报告\n{}\n{}\n\n# 本地质量信号\n{}\n\n# 修订约束卡\n{}",
+                "\n\n# 原稿\n{}\n{}\n\n# 试读报告\n{}\n{}\n\n# 本地质量信号\n{}\n\n# 修订约束卡\n{}",
                 source.content,
                 DATA_BLOCK_BOUNDARY,
                 review_content,
@@ -2759,7 +2804,12 @@ pub(crate) fn enforce_workflow_prompt_budget(prompt: String) -> BudgetedPrompt {
 }
 
 fn section_heading(section: &str) -> String {
-    section.lines().next().unwrap_or_default().trim().to_string()
+    section
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 /// Skill 段内的二级裁剪：删掉阶段细则，保留 Always 通用规则。
@@ -2787,9 +2837,7 @@ fn strip_skill_stage_section(section: &str) -> Option<String> {
         return Some(String::new());
     }
     let mut result = kept.join("\n").trim_end().to_string();
-    result.push_str(
-        "\n\n（本轮上下文预算有限，本 Skill 仅保留通用规则，阶段细则已省略）",
-    );
+    result.push_str("\n\n（本轮上下文预算有限，本 Skill 仅保留通用规则，阶段细则已省略）");
     Some(result)
 }
 
@@ -2860,7 +2908,9 @@ fn prompt_section_priority(section: &str) -> u8 {
 fn is_skill_section(section: &str) -> bool {
     let mut lines = section.lines();
     matches!(lines.next(), Some("# 题材 Skill" | "# 写作 Craft Skill"))
-        && lines.next().is_some_and(|line| line.starts_with("Skill 来源：应用内写作资料库 / "))
+        && lines
+            .next()
+            .is_some_and(|line| line.starts_with("Skill 来源：应用内写作资料库 / "))
 }
 
 fn compact_prompt_section(section: &str, target_chars: usize) -> String {
@@ -2891,14 +2941,19 @@ fn continuity_review_method_context(
     project: &Project,
     agent: &Agent,
 ) -> AppResult<String> {
-    let skills = genre_skill::load_stage_skills(state, project, &Stage::Review, &agent.allowed_skill_keys)?;
+    let skills =
+        genre_skill::load_stage_skills(state, project, &Stage::Review, &agent.allowed_skill_keys)?;
     let mut context = String::new();
     skills.append_to(&mut context);
     Ok(context)
 }
 
 #[cfg(test)]
-fn render_project_genre_skill(state: &AppState, project: &Project, stage: &Stage) -> AppResult<String> {
+fn render_project_genre_skill(
+    state: &AppState,
+    project: &Project,
+    stage: &Stage,
+) -> AppResult<String> {
     Ok(genre_skill::load_stage_skills(state, project, stage, &[])?.genre_rules)
 }
 
@@ -4485,31 +4540,37 @@ pub(crate) fn approved_outline_section_for_chapter(
     }
 }
 
-fn parent_for_stage(
+pub(crate) fn resolve_stage_source_body(
     state: &AppState,
     project_id: i64,
     stage: &Stage,
     chapter_id: Option<i64>,
-) -> AppResult<Option<i64>> {
+    source_artifact: Option<&Artifact>,
+) -> AppResult<Option<Artifact>> {
     match stage {
         Stage::Review => {
+            if let Some(source) = source_artifact {
+                return Ok(Some(source.clone()));
+            }
             if let Some(chapter_id) = chapter_id {
-                Ok(state
-                    .latest_approved_chapter_body(project_id, chapter_id)?
-                    .map(|artifact| artifact.id))
+                state.latest_approved_chapter_body(project_id, chapter_id)
             } else {
                 Ok(None)
             }
         }
-        Stage::Revision => Ok(state
-            .latest_artifact(project_id, "revision", chapter_id)?
-            .or_else(|| {
-                state
-                    .latest_artifact(project_id, "draft", chapter_id)
-                    .ok()
-                    .flatten()
-            })
-            .map(|artifact| artifact.id)),
+        Stage::Revision => {
+            let review = if source_artifact.is_none() {
+                state.approved_artifact(project_id, "review", chapter_id)?
+            } else {
+                None
+            };
+            resolve_revision_source(
+                state,
+                project_id,
+                chapter_id,
+                source_artifact.or(review.as_ref()),
+            )
+        }
         _ => Ok(None),
     }
 }
@@ -5268,18 +5329,34 @@ mod tests {
             ("都市异能", "urban_supernatural"),
             ("仙侠", "xianxia_power_fantasy"),
         ] {
-            let project = state.create_project(NewProject {
-                title: genre.to_string(),
-                genre: genre.to_string(),
-                target_words: 100_000,
-                premise: "测试章节任务".to_string(),
-            }).unwrap();
+            let project = state
+                .create_project(NewProject {
+                    title: genre.to_string(),
+                    genre: genre.to_string(),
+                    target_words: 100_000,
+                    premise: "测试章节任务".to_string(),
+                })
+                .unwrap();
             let chapter = state.list_chapters(project.id).unwrap().remove(0);
-            state.with_conn(|conn| {
-                conn.execute("UPDATE writing_skills SET enabled = 0 WHERE skill_key = ?1", [key])?;
-                Ok(())
-            }).unwrap();
-            let prompt = build_prompt(&state, project.id, &Stage::Draft, Some(chapter.id), None, None, None).unwrap();
+            state
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE writing_skills SET enabled = 0 WHERE skill_key = ?1",
+                        [key],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let prompt = build_prompt(
+                &state,
+                project.id,
+                &Stage::Draft,
+                Some(chapter.id),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
             assert!(prompt.contains("# 本章柔性任务契约"));
             assert!(prompt.contains("长篇连续性与主动性"));
             assert!(!prompt.contains("# 题材 Skill"));
@@ -5291,16 +5368,23 @@ mod tests {
     fn budget_classifies_only_real_skill_headings() {
         assert_eq!(prompt_section_priority("# 当前候选稿 Skill\n这是正文"), 4);
         assert_ne!(prompt_section_priority("# 题材 Skill\n这是正文"), 0);
-        assert_eq!(prompt_section_priority("# 题材 Skill\nSkill 来源：应用内写作资料库 / mystery\n## 通用规则\n正式规则"), 0);
+        assert_eq!(
+            prompt_section_priority(
+                "# 题材 Skill\nSkill 来源：应用内写作资料库 / mystery\n## 通用规则\n正式规则"
+            ),
+            0
+        );
 
         let candidate = "# 当前候选稿 Skill\n候选开头".to_string() + &"正文".repeat(13_000);
-        let rules = "\n\n# 题材 Skill\nSkill 来源：应用内写作资料库 / mystery\n\n## 试读 阶段规则\n";
+        let rules =
+            "\n\n# 题材 Skill\nSkill 来源：应用内写作资料库 / mystery\n\n## 试读 阶段规则\n";
         let retained = enforce_workflow_prompt_budget(format!("{candidate}{rules}实际规则"));
         assert!(retained.prompt.contains("候选开头"));
         assert!(retained.prompt.contains("实际规则"));
 
         let oversized_rules = "规则".repeat(13_000);
-        let removed = enforce_workflow_prompt_budget(format!("# 任务\n继续试读{rules}{oversized_rules}"));
+        let removed =
+            enforce_workflow_prompt_budget(format!("# 任务\n继续试读{rules}{oversized_rules}"));
         assert!(removed.prompt.contains("继续试读"));
         assert!(!removed.prompt.contains("Skill 来源"));
         assert_eq!(removed.dropped_sections, vec!["# 题材 Skill"]);
@@ -5377,7 +5461,17 @@ mod tests {
             })
             .unwrap();
 
-        let rendered = genre_skill::load_stage_skills(&state, &project, &Stage::Draft, &["continuity_and_agency".to_string(), "unrelated_romance_craft".to_string()]).unwrap().craft_rules;
+        let rendered = genre_skill::load_stage_skills(
+            &state,
+            &project,
+            &Stage::Draft,
+            &[
+                "continuity_and_agency".to_string(),
+                "unrelated_romance_craft".to_string(),
+            ],
+        )
+        .unwrap()
+        .craft_rules;
 
         assert!(rendered.contains("continuity_and_agency"));
         assert!(!rendered.contains("UNRELATED_SKILL_MARKER"));
@@ -5915,7 +6009,7 @@ mod tests {
             evidence_quote: "青瓷瓶里还剩下半瓶赤髓原浆".to_string(),
             action_evidence_quote: "陆烬把剩下半瓶原浆封好".to_string(),
         };
-        assert!(model_issue_duplicates_ledger_check(&model_issue));
+        assert!(is_ledger_state_issue(&model_issue));
 
         let empty_report = crate::models::LedgerContinuityReport {
             project_id: 1,
@@ -5924,6 +6018,7 @@ mod tests {
             issues: Vec::new(),
         };
         assert!(ledger_review_issues(Some(&empty_report)).is_empty());
+        assert!(!ledger_covers_model_issue(&model_issue, &empty_report));
 
         let report = crate::models::LedgerContinuityReport {
             project_id: 1,
@@ -5942,6 +6037,17 @@ mod tests {
             }],
         };
         let issues = ledger_review_issues(Some(&report));
+        assert!(!ledger_covers_model_issue(&model_issue, &report));
+        let mut duplicate = ReviewIssue {
+            location: "末段".to_string(),
+            issue_type: "物件状态".to_string(),
+            evidence_quote: "再次催动早已碎掉的裂纹玉牌".to_string(),
+            action_evidence_quote: String::new(),
+            ..model_issue
+        };
+        assert!(ledger_covers_model_issue(&duplicate, &report));
+        duplicate.evidence_quote = "他停下来反复回忆那枚裂纹玉牌".to_string();
+        assert!(!ledger_covers_model_issue(&duplicate, &report));
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].issue_type, "状态账本冲突/availability");
         assert!(issues[0].reason.contains("第 3 章"));
@@ -6750,7 +6856,10 @@ mod tests {
 
         state
             .with_conn(|conn| {
-                conn.execute("UPDATE writing_skills SET enabled = 0 WHERE id = ?1", [skill.id])?;
+                conn.execute(
+                    "UPDATE writing_skills SET enabled = 0 WHERE id = ?1",
+                    [skill.id],
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -6761,10 +6870,19 @@ mod tests {
         assert!(prompt.contains("应用内写作资料库 / continuity_and_agency"));
         assert!(prompt.contains("新正文") && prompt.contains("续章正文"));
 
-        let setting = state.insert_artifact(
-            project.id, None, "setting", "设定", "旧街只在退潮后开放。", None,
-        ).unwrap();
-        state.approve_stage(project.id, "setting", setting.id, "").unwrap();
+        let setting = state
+            .insert_artifact(
+                project.id,
+                None,
+                "setting",
+                "设定",
+                "旧街只在退潮后开放。",
+                None,
+            )
+            .unwrap();
+        state
+            .approve_stage(project.id, "setting", setting.id, "")
+            .unwrap();
         review().await.unwrap();
         review().await.unwrap();
         assert_eq!(review_count(), 6, "已批准设定变化后应重新审校");
@@ -6772,16 +6890,18 @@ mod tests {
         assert!(prompt.contains("旧街只在退潮后开放。"));
         assert!(prompt.contains("新正文") && prompt.contains("续章正文"));
 
-        state.save_canon_entry(crate::models::SaveCanonEntry {
-            id: None,
-            project_id: project.id,
-            category: "world".to_string(),
-            title: "街道禁令".to_string(),
-            content: "警戒线以内禁止点灯。".to_string(),
-            status: "approved".to_string(),
-            source_artifact_id: None,
-            source_chapter_id: None,
-        }).unwrap();
+        state
+            .save_canon_entry(crate::models::SaveCanonEntry {
+                id: None,
+                project_id: project.id,
+                category: "world".to_string(),
+                title: "街道禁令".to_string(),
+                content: "警戒线以内禁止点灯。".to_string(),
+                status: "approved".to_string(),
+                source_artifact_id: None,
+                source_chapter_id: None,
+            })
+            .unwrap();
         review().await.unwrap();
         review().await.unwrap();
         assert_eq!(review_count(), 7, "已批准 Canon 资料变化后应重新审校");

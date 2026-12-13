@@ -12,11 +12,99 @@ import {
   isTopLevelStreamingRun,
   parseReviewIssues,
   resolveEventConversationId,
+  isConversationForeground,
+  watchdogCancellationAccepted,
+  shouldIgnoreAssistantEnter,
+  shouldApplyAgentArtifactToWorkspace,
   parseReviewSummary,
   partialConfirmationNotice,
   scrollFeedToBottom,
   splitThinkingContent,
 } from "./BookStudioWorkspace";
+import * as workspaceModule from "./BookStudioWorkspace";
+import { isCurrentConversationProject, selectInitialConversationId } from "./conversationSelection";
+
+describe("工作区会话项目切换", () => {
+  it("忽略已切换项目之前发出的会话列表响应", () => {
+    expect(isCurrentConversationProject(7, 8)).toBe(false);
+    expect(isCurrentConversationProject(8, 8)).toBe(true);
+  });
+
+  it("没有打开的会话时保持空选择，等待用户显式新建", () => {
+    expect(selectInitialConversationId([], null)).toBeNull();
+  });
+});
+
+describe("删除运行中的会话", () => {
+  it("先停止该会话所有运行，确认收尾后才删除", async () => {
+    const steps: string[] = [];
+    let checks = 0;
+    const stopAndDelete = workspaceModule.stopAndDeleteConversation;
+
+    expect(typeof stopAndDelete).toBe("function");
+    if (typeof stopAndDelete !== "function") return;
+
+    await stopAndDelete(
+      async () => {
+        checks += 1;
+        return checks < 3 ? [41, 42] : [];
+      },
+      async (runId) => { steps.push(`cancel:${runId}`); },
+      async () => { steps.push("delete"); },
+      async () => { steps.push("wait"); },
+      4,
+    );
+
+    expect(steps).toEqual(["cancel:41", "cancel:42", "wait", "delete"]);
+  });
+
+  it("任务没有收尾时保留会话，不执行删除", async () => {
+    const deleteConversation = vi.fn(async () => {});
+    const stopAndDelete = workspaceModule.stopAndDeleteConversation;
+
+    expect(typeof stopAndDelete).toBe("function");
+    if (typeof stopAndDelete !== "function") return;
+
+    await expect(stopAndDelete(
+      async () => [41],
+      async () => {},
+      deleteConversation,
+      async () => {},
+      2,
+    )).rejects.toThrow("任务仍在收尾");
+    expect(deleteConversation).not.toHaveBeenCalled();
+  });
+});
+
+describe("Agent 工作区交互边界", () => {
+  it("轮询恢复只在任务所属会话显示全局错误", () => {
+    expect(isConversationForeground(7, 7)).toBe(true);
+    expect(isConversationForeground(8, 7)).toBe(false);
+    expect(isConversationForeground(null, 7)).toBe(false);
+    expect(isConversationForeground(7, null)).toBe(false);
+  });
+
+  it("只有后端确认停止请求后看门狗才释放会话运行锁", () => {
+    expect(watchdogCancellationAccepted("cancellation_requested")).toBe(true);
+    expect(watchdogCancellationAccepted("cancelled")).toBe(true);
+    expect(watchdogCancellationAccepted("running")).toBe(false);
+    expect(watchdogCancellationAccepted(null)).toBe(false);
+  });
+
+  it("输入法组字期间不发送 Enter", () => {
+    expect(shouldIgnoreAssistantEnter({ isComposing: true, keyCode: 13 })).toBe(true);
+    expect(shouldIgnoreAssistantEnter({ isComposing: false, keyCode: 229 })).toBe(true);
+    expect(shouldIgnoreAssistantEnter({ isComposing: false, keyCode: 13 })).toBe(false);
+  });
+
+  it("后台结果只作用于当前会话和当前章节", () => {
+    expect(shouldApplyAgentArtifactToWorkspace(1, 1, 11, 11, "workbench")).toBe(true);
+    expect(shouldApplyAgentArtifactToWorkspace(1, 2, 11, 11, "workbench")).toBe(false);
+    expect(shouldApplyAgentArtifactToWorkspace(1, 1, 12, 11, "workbench")).toBe(false);
+    expect(shouldApplyAgentArtifactToWorkspace(1, 1, null, 11, "workbench")).toBe(false);
+    expect(shouldApplyAgentArtifactToWorkspace(1, 1, 11, 11, "official")).toBe(false);
+  });
+});
 
 function workspace(overrides: Record<string, unknown> = {}) {
   return {

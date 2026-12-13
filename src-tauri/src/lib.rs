@@ -22,6 +22,7 @@ pub mod quality;
 pub mod reference;
 mod stage_agent;
 pub mod story_architecture;
+mod story_chronology;
 pub mod story_index;
 pub mod story_search;
 pub mod tool_runtime;
@@ -32,27 +33,27 @@ pub mod workflow;
 use application::ApplicationGateway;
 use commands::{
     analyze_artifact_quality, analyze_chapter_gate, apply_action_proposal,
-    apply_adoption_proposals, approve_stage, cancel_agent_run, check_artifact_ledger_continuity,
-    clear_chapter_history, confirm_current_plan, confirm_story_bible, confirm_story_bible_review,
-    create_chapter, create_chapter_from_plan, create_conversation, create_project,
-    delete_ai_provider, delete_artifact, delete_chapter, delete_chapter_plan, delete_canon_entry,
-    delete_conversation, delete_project, export_project,
-    generate_chapter_split_plan, get_active_agent_run, get_agent_run, get_artifact_v2, get_project,
-    get_project_workspace, get_provider_capabilities, get_settings, get_story_search_status,
-    import_reference_text, list_action_proposals_v2, list_adoption_proposals, list_agent_tools,
-    list_agents, list_ai_providers, list_artifact_summaries, list_conversations, list_index_jobs,
-    list_models, list_projects, list_reference_materials, list_run_events, list_story_arcs,
-    list_writing_skills,
+    apply_adoption_proposals, approve_stage, archive_conversation, cancel_agent_run,
+    check_artifact_ledger_continuity, clear_chapter_history, confirm_current_plan,
+    confirm_story_bible, confirm_story_bible_review, create_chapter, create_chapter_from_plan,
+    create_conversation, create_project, delete_ai_provider, delete_artifact, delete_canon_entry,
+    delete_chapter, delete_chapter_plan, delete_conversation, delete_project, export_project,
+    generate_chapter_split_plan, generate_conversation_title, generate_story_chronology,
+    get_active_agent_run, get_agent_run, get_artifact_v2, get_project, get_project_workspace,
+    get_provider_capabilities, get_settings, get_story_search_status, import_reference_text,
+    list_action_proposals_v2, list_active_conversation_run_ids, list_adoption_proposals,
+    list_agent_tools, list_agents, list_ai_providers, list_archived_conversations,
+    list_artifact_summaries, list_conversations, list_index_jobs, list_models, list_projects,
+    list_reference_materials, list_run_events, list_story_arcs, list_writing_skills,
     prepare_artifact_adoptions, preview_agent_run, rebuild_story_index, rebuild_story_search_index,
     reject_action_proposal, reject_adoption_proposals, remove_reference_material,
     rename_conversation, replace_artifact_span, rerank_story_context, reset_agent_prompt,
-    retry_index_jobs,
-    review_project_continuity, review_story_bible, revise_artifact_span_with_ai,
-    save_agent_settings, save_ai_provider, save_ai_settings, save_chapter_plan, save_foreshadowing,
-    save_canon_entry, save_writing_skill, search_story, search_story_context,
-    search_story_facts, start_agent_run, start_orchestrator_turn, start_revision_run,
-    start_story_architect_run, test_ai_connection, update_adoption_proposal, update_chapter,
-    update_project, update_reference_material,
+    restore_conversation, retry_index_jobs, review_project_continuity, review_story_bible,
+    revise_artifact_span_with_ai, save_agent_settings, save_ai_provider, save_ai_settings,
+    save_canon_entry, save_chapter_plan, save_foreshadowing, save_writing_skill, search_story,
+    search_story_context, search_story_facts, start_agent_run, start_orchestrator_turn,
+    start_revision_run, start_story_architect_run, test_ai_connection, update_adoption_proposal,
+    update_chapter, update_project, update_reference_material,
 };
 use db::AppState;
 use tauri::{Emitter, Manager};
@@ -146,7 +147,12 @@ pub fn run() {
             preview_agent_run,
             start_agent_run,
             start_orchestrator_turn,
+            generate_conversation_title,
             list_conversations,
+            list_archived_conversations,
+            archive_conversation,
+            restore_conversation,
+            list_active_conversation_run_ids,
             create_conversation,
             rename_conversation,
             delete_conversation,
@@ -160,6 +166,7 @@ pub fn run() {
             get_artifact_v2,
             list_artifact_summaries,
             list_index_jobs,
+            generate_story_chronology,
             get_provider_capabilities,
             list_action_proposals_v2,
             apply_action_proposal,

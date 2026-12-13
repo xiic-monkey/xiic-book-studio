@@ -322,6 +322,7 @@ type SubagentRowProps = {
   statusLabel: string;
   running: boolean;
   onOpen: () => void;
+  onOpenArtifact?: () => void;
   expanded?: boolean;
   onToggle?: () => void;
   children?: ReactNode;
@@ -339,6 +340,7 @@ export function AssistantSubagentRow({
   statusLabel,
   running,
   onOpen,
+  onOpenArtifact,
   expanded = false,
   onToggle,
   children,
@@ -366,6 +368,16 @@ export function AssistantSubagentRow({
           {running ? <span className="animated-gradient-text">{statusLabel}</span> : statusLabel}
         </span>
         <span className="assistant-tl-row-actions">
+          {onOpenArtifact && (
+            <button
+              type="button"
+              className="assistant-output-link"
+              onClick={(event) => { event.stopPropagation(); onOpenArtifact(); }}
+              onKeyDown={(event) => event.stopPropagation()}
+            >
+              打开本次产物
+            </button>
+          )}
           <button
             type="button"
             className="assistant-tl-secondary-action"

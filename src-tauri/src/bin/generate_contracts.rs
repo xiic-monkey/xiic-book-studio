@@ -36,6 +36,10 @@ fn render() -> String {
     output.push_str(&declaration::<StoryIndexSource>());
     output.push_str(&declaration::<StorySearchSource>());
     output.push_str(&declaration::<DerivedIndexJob>());
+    output.push_str(&declaration::<StoryChronologyStatus>());
+    output.push_str(&declaration::<StoryChronologyEntry>());
+    output.push_str(&declaration::<StoryChronologySection>());
+    output.push_str(&declaration::<StoryChronology>());
     output.push_str(&declaration::<AdoptionProposal>());
     output.push_str(&declaration::<StoryBible>());
     output.push_str(&declaration::<StoryArc>());

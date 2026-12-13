@@ -22,15 +22,15 @@ use crate::{
     error::{AppError, AppResult},
     genre_skill,
     models::{
-        Agent, AiProvider, AiSettings, Approval, Artifact, ArtifactFilters, Chapter,
+        Agent, AiProvider, AiSettings, Approval, Artifact, ArtifactFilters, CanonEntry, Chapter,
         ChapterMemoryRecord, ChapterPlan, ChapterUpdate, ContinuityLedgerEntry, Conversation,
-        DerivedIndexJob,
-        Foreshadowing, ImportReferenceTextRequest, CanonEntry, Message,
-        NewChapter, NewProject, Project, ProjectDetail, ProjectGenreSkill, ProjectUpdate, ReferenceMaterial, RunEvent,
-        SaveAgentSettings, SaveAiProvider, SaveAiSettings, SaveChapterPlan, SaveForeshadowing,
-        SaveCanonEntry, SaveWritingSkill, StoryArc, StoryBible, StoryBibleReview, StoryEntity,
-        StoryEvent, StoryEventParticipant, StoryFact, StoryIndexSource, StorySearchSource,
-        StoryThread, UpdateReferenceMaterialRequest, WorkflowRun, WritingSkill,
+        DerivedIndexJob, Foreshadowing, ImportReferenceTextRequest, Message, NewChapter,
+        NewProject, Project, ProjectDetail, ProjectGenreSkill, ProjectUpdate, ReferenceMaterial,
+        RunEvent, SaveAgentSettings, SaveAiProvider, SaveAiSettings, SaveCanonEntry,
+        SaveChapterPlan, SaveForeshadowing, SaveWritingSkill, StoryArc, StoryBible,
+        StoryBibleReview, StoryEntity, StoryEvent, StoryEventParticipant, StoryFact,
+        StoryIndexSource, StorySearchSource, StoryThread, UpdateReferenceMaterialRequest,
+        WorkflowRun, WritingSkill,
     },
     reference::ReferenceStore,
     workflow,
@@ -323,6 +323,8 @@ impl AppState {
                     title TEXT NOT NULL DEFAULT '主会话',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
+                    archived_at TEXT,
+                    title_generation_attempted INTEGER NOT NULL DEFAULT 1,
                     FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
                 );
 
@@ -976,6 +978,11 @@ impl AppState {
             crate::story_search::ensure_sqlite_vec_loaded_if_present_on_connection(self, conn)?;
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let result = (|| {
+                if !active_project_run_ids_tx(conn, id)?.is_empty() {
+                    return Err(AppError::Validation(
+                        "该书仍有 Agent 任务正在运行或收尾，请等待任务结束后再删除".to_string(),
+                    ));
+                }
                 // agent_run_contexts keeps a RESTRICT reference to prepared_contexts.
                 // Remove the join rows explicitly before project cascades run so
                 // SQLite cannot fail depending on cascade deletion order.
@@ -1612,6 +1619,12 @@ impl AppState {
                     .optional()?
                     .ok_or_else(|| AppError::Validation("章节不存在".to_string()))?;
 
+                if !active_chapter_run_ids_tx(conn, project_id, chapter_id)?.is_empty() {
+                    return Err(AppError::Validation(
+                        "该章节仍有 Agent 任务正在运行或收尾，请等待任务结束后再删除".to_string(),
+                    ));
+                }
+
                 // See delete_project: this association uses ON DELETE RESTRICT.
                 conn.execute(
                     "DELETE FROM agent_run_contexts
@@ -1627,6 +1640,7 @@ impl AppState {
                     "DELETE FROM chapters WHERE id = ?1 AND project_id = ?2",
                     params![chapter_id, project_id],
                 )?;
+                crate::story_chronology::invalidate_tx(conn, project_id)?;
                 let timestamp = now();
                 conn.execute(
                     "UPDATE chapters
@@ -2358,7 +2372,8 @@ impl AppState {
         indexed: &crate::story_index::IndexedChapter,
     ) -> AppResult<()> {
         self.with_conn(|conn| {
-            let current_content = conn
+            let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+            let current_content = tx
                 .query_row(
                     "SELECT a.content FROM chapters c
                      INNER JOIN artifacts a ON a.id = c.current_artifact_id
@@ -2376,7 +2391,6 @@ impl AppState {
             }
 
             let timestamp = now();
-            let tx = conn.unchecked_transaction()?;
             tx.execute(
                 "DELETE FROM story_facts WHERE project_id = ?1 AND source_artifact_id = ?2",
                 params![project_id, source_artifact_id],
@@ -2456,6 +2470,7 @@ impl AppState {
                     indexed_at = excluded.indexed_at",
                 params![project_id, chapter_id, source_artifact_id, source_text_hash, normalization_version, timestamp],
             )?;
+            crate::story_chronology::invalidate_tx(&tx, project_id)?;
             tx.commit()?;
             Ok(())
         })
@@ -2700,8 +2715,9 @@ impl AppState {
         artifact_id: i64,
         content: &str,
     ) -> AppResult<Artifact> {
-        self.with_conn(|conn| {
-            let changed = conn.execute(
+        let artifact = self.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
                 "UPDATE artifacts SET content = ?1 WHERE id = ?2 AND project_id = ?3",
                 params![content, artifact_id, project_id],
             )?;
@@ -2710,8 +2726,22 @@ impl AppState {
                     "产物不存在或不属于当前项目".to_string(),
                 ));
             }
-            query_artifact_by_id(conn, artifact_id)
-        })
+            let chapter_id = tx.query_row(
+                "SELECT c.id FROM chapters c JOIN story_chronologies sc ON sc.project_id = c.project_id
+                 WHERE c.project_id = ?1 AND c.current_artifact_id = ?2",
+                params![project_id, artifact_id], |row| row.get::<_, i64>(0),
+            ).optional()?;
+            if let Some(chapter_id) = chapter_id {
+                invalidate_story_index_from_chapter_tx(&tx, project_id, chapter_id)?;
+                crate::index_jobs::enqueue_chapter_index_jobs_tx(&tx, project_id, chapter_id, artifact_id, &now())?;
+                crate::index_jobs::queue_chronology_prerequisites_tx(&tx, project_id)?;
+            }
+            let artifact = query_artifact_by_id(&tx, artifact_id)?;
+            tx.commit()?;
+            Ok(artifact)
+        })?;
+        self.wake_index_worker();
+        Ok(artifact)
     }
 
     pub fn delete_artifact(&self, project_id: i64, artifact_id: i64) -> AppResult<()> {
@@ -2740,6 +2770,15 @@ impl AppState {
             crate::story_search::ensure_sqlite_vec_loaded_if_present_on_connection(self, conn)?;
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let result = (|| {
+                let active_run_ids = match artifact.chapter_id {
+                    Some(chapter_id) => active_chapter_run_ids_tx(conn, project_id, chapter_id)?,
+                    None => active_project_run_ids_tx(conn, project_id)?,
+                };
+                if !active_run_ids.is_empty() {
+                    return Err(AppError::Validation(
+                        "Agent 任务正在使用该书或章节资料，请等待任务结束后再删除版本".to_string(),
+                    ));
+                }
                 delete_artifact_search_data_tx(conn, project_id, artifact_id)?;
                 // Some existing databases were created before all artifact references had
                 // the intended ON DELETE action. Clean up the dependent rows explicitly so
@@ -2831,6 +2870,11 @@ impl AppState {
             crate::story_search::ensure_sqlite_vec_loaded_if_present_on_connection(self, conn)?;
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let result = (|| {
+                if !active_chapter_run_ids_tx(conn, project_id, chapter_id)?.is_empty() {
+                    return Err(AppError::Validation(
+                        "该章节仍有 Agent 任务正在运行或收尾，请等待任务结束后再清理历史".to_string(),
+                    ));
+                }
                 for artifact in &to_delete {
                     delete_artifact_search_data_tx(conn, project_id, artifact.id)?;
                     let changed = conn.execute(
@@ -2953,6 +2997,7 @@ impl AppState {
         error: Option<&str>,
         elapsed_ms: i64,
     ) -> AppResult<WorkflowRun> {
+        let finished_at = now();
         self.with_conn(|conn| {
             let updated = conn.execute(
                 "UPDATE workflow_runs
@@ -2963,13 +3008,23 @@ impl AppState {
             if updated == 0 {
                 return Err(AppError::Validation("运行记录不存在".to_string()));
             }
-            conn.query_row(
+            let run = conn.query_row(
                 "SELECT id, project_id, chapter_id, stage, input, output, status, error, elapsed_ms, created_at, parent_run_id, agent_key, run_kind, task_title, conversation_id
                  FROM workflow_runs WHERE id = ?1",
                 params![run_id],
                 map_workflow_run,
-            )
-            .map_err(AppError::from)
+            )?;
+            if run.parent_run_id.is_none()
+                && matches!(run.status.as_str(), "success" | "failed" | "cancelled")
+            {
+                if let Some(conversation_id) = run.conversation_id {
+                    conn.execute(
+                        "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
+                        params![finished_at, conversation_id],
+                    )?;
+                }
+            }
+            Ok(run)
         })
     }
 
@@ -3014,6 +3069,10 @@ impl AppState {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![project_id, chapter_id, conversation_id, role, trimmed, now],
             )?;
+            conn.execute(
+                "UPDATE conversations SET updated_at = ?1 WHERE id = ?2 AND project_id = ?3",
+                params![now, conversation_id, project_id],
+            )?;
             let id = conn.last_insert_rowid();
             conn.query_row(
                 "SELECT id, project_id, chapter_id, conversation_id, role, content, created_at
@@ -3048,8 +3107,23 @@ impl AppState {
     pub fn list_conversations(&self, project_id: i64) -> AppResult<Vec<Conversation>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, project_id, title, created_at, updated_at
-                 FROM conversations WHERE project_id = ?1 ORDER BY id ASC",
+                "SELECT id, project_id, title, created_at, updated_at, archived_at,
+                        title_generation_attempted
+                 FROM conversations WHERE project_id = ?1 AND archived_at IS NULL ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map(params![project_id], map_conversation)?;
+            collect_rows(rows)
+        })
+    }
+
+    pub fn list_archived_conversations(&self, project_id: i64) -> AppResult<Vec<Conversation>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, title, created_at, updated_at, archived_at,
+                        title_generation_attempted
+                 FROM conversations
+                 WHERE project_id = ?1 AND archived_at IS NOT NULL
+                 ORDER BY updated_at DESC, id DESC",
             )?;
             let rows = stmt.query_map(params![project_id], map_conversation)?;
             collect_rows(rows)
@@ -3063,7 +3137,8 @@ impl AppState {
     ) -> AppResult<Conversation> {
         self.with_conn(|conn| {
             conn.query_row(
-                "SELECT id, project_id, title, created_at, updated_at
+                "SELECT id, project_id, title, created_at, updated_at, archived_at,
+                        title_generation_attempted
                  FROM conversations WHERE id = ?1 AND project_id = ?2",
                 params![conversation_id, project_id],
                 map_conversation,
@@ -3080,34 +3155,32 @@ impl AppState {
     /// 取该书的默认会话；没有就建一条。老数据在迁移时已经归入默认会话。
     pub fn ensure_conversation(&self, project_id: i64) -> AppResult<Conversation> {
         self.get_project(project_id)?;
-        if let Some(existing) = self
-            .list_conversations(project_id)?
-            .into_iter()
-            .next()
-        {
+        if let Some(existing) = self.list_conversations(project_id)?.into_iter().next() {
             return Ok(existing);
         }
         self.create_conversation(project_id, "主会话")
     }
 
-    pub fn create_conversation(
-        &self,
-        project_id: i64,
-        title: &str,
-    ) -> AppResult<Conversation> {
+    pub fn create_conversation(&self, project_id: i64, title: &str) -> AppResult<Conversation> {
         self.get_project(project_id)?;
         let trimmed = title.trim();
-        let title = if trimmed.is_empty() { "新会话" } else { trimmed };
+        let title = if trimmed.is_empty() {
+            "新会话"
+        } else {
+            trimmed
+        };
         let now = now();
         self.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO conversations (project_id, title, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?3)",
+                "INSERT INTO conversations
+                    (project_id, title, created_at, updated_at, title_generation_attempted)
+                 VALUES (?1, ?2, ?3, ?3, 0)",
                 params![project_id, title, now],
             )?;
             let id = conn.last_insert_rowid();
             conn.query_row(
-                "SELECT id, project_id, title, created_at, updated_at
+                "SELECT id, project_id, title, created_at, updated_at, archived_at,
+                        title_generation_attempted
                  FROM conversations WHERE id = ?1",
                 params![id],
                 map_conversation,
@@ -3127,45 +3200,136 @@ impl AppState {
             return Err(AppError::Validation("会话标题不能为空".to_string()));
         }
         self.get_conversation(project_id, conversation_id)?;
-        let now = now();
         self.with_conn(|conn| {
             conn.execute(
-                "UPDATE conversations SET title = ?1, updated_at = ?2 WHERE id = ?3",
-                params![trimmed, now, conversation_id],
+                "UPDATE conversations SET title = ?1 WHERE id = ?2 AND project_id = ?3",
+                params![trimmed, conversation_id, project_id],
             )?;
             Ok(())
         })?;
         self.get_conversation(project_id, conversation_id)
     }
 
-    /// 删除会话：连带清掉它下面的消息与运行记录。至少保留一个会话。
-    pub fn delete_conversation(
+    /// 为新会话原子领取唯一一次标题生成机会。
+    pub fn claim_conversation_title_generation(
         &self,
         project_id: i64,
         conversation_id: i64,
-    ) -> AppResult<()> {
-        self.get_conversation(project_id, conversation_id)?;
-        let remaining = self.list_conversations(project_id)?.len();
-        if remaining <= 1 {
-            return Err(AppError::Validation(
-                "至少保留一个会话".to_string(),
-            ));
+    ) -> AppResult<bool> {
+        let claimed = self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE conversations SET title_generation_attempted = 1
+                 WHERE project_id = ?1 AND id = ?2 AND title_generation_attempted = 0",
+                params![project_id, conversation_id],
+            )
+            .map_err(AppError::from)
+        })?;
+        if claimed == 0 {
+            self.get_conversation(project_id, conversation_id)?;
+        }
+        Ok(claimed > 0)
+    }
+
+    /// 只允许模型为未命名占位会话设置标题，且不改变最后交互时间。
+    pub fn set_generated_conversation_title(
+        &self,
+        project_id: i64,
+        conversation_id: i64,
+        title: &str,
+    ) -> AppResult<Conversation> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::Validation("会话标题不能为空".to_string()));
         }
         self.with_conn(|conn| {
             conn.execute(
+                "UPDATE conversations SET title = ?1
+                 WHERE project_id = ?2 AND id = ?3 AND title IN ('新会话', '主会话')",
+                params![trimmed, project_id, conversation_id],
+            )?;
+            Ok(())
+        })?;
+        self.get_conversation(project_id, conversation_id)
+    }
+
+    pub fn archive_conversation(
+        &self,
+        project_id: i64,
+        conversation_id: i64,
+    ) -> AppResult<Conversation> {
+        self.get_conversation(project_id, conversation_id)?;
+        let archived_at = now();
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE conversations SET archived_at = ?1 WHERE id = ?2 AND project_id = ?3",
+                params![archived_at, conversation_id, project_id],
+            )?;
+            Ok(())
+        })?;
+        self.get_conversation(project_id, conversation_id)
+    }
+
+    pub fn restore_conversation(
+        &self,
+        project_id: i64,
+        conversation_id: i64,
+    ) -> AppResult<Conversation> {
+        self.get_conversation(project_id, conversation_id)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE conversations SET archived_at = NULL WHERE id = ?1 AND project_id = ?2",
+                params![conversation_id, project_id],
+            )?;
+            Ok(())
+        })?;
+        self.get_conversation(project_id, conversation_id)
+    }
+
+    /// 删除会话：连带清掉它下面的消息与运行记录。
+    pub fn delete_conversation(&self, project_id: i64, conversation_id: i64) -> AppResult<()> {
+        self.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let belongs_to_project: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?1 AND project_id = ?2)",
+                params![conversation_id, project_id],
+                |row| row.get(0),
+            )?;
+            if !belongs_to_project {
+                return Err(AppError::Validation("会话不存在".to_string()));
+            }
+            let active_run_ids = active_conversation_run_ids_tx(&tx, project_id, conversation_id)?;
+            if !active_run_ids.is_empty() {
+                return Err(AppError::Validation(
+                    "会话仍有 Agent 任务正在收尾，请等待任务结束后再删除".to_string(),
+                ));
+            }
+            tx.execute(
                 "DELETE FROM messages WHERE conversation_id = ?1",
                 params![conversation_id],
             )?;
-            conn.execute(
+            tx.execute(
                 "DELETE FROM workflow_runs WHERE conversation_id = ?1",
                 params![conversation_id],
             )?;
-            conn.execute(
+            tx.execute(
                 "DELETE FROM conversations WHERE id = ?1",
                 params![conversation_id],
             )?;
+            tx.commit()?;
             Ok(())
         })
+    }
+
+    pub fn list_active_conversation_run_ids(
+        &self,
+        project_id: i64,
+        conversation_id: i64,
+    ) -> AppResult<Vec<i64>> {
+        self.get_conversation(project_id, conversation_id)?;
+        self.with_conn(|conn| active_conversation_run_ids_tx(conn, project_id, conversation_id))
     }
 
     pub fn conversation_id_for_run(&self, run_id: i64) -> AppResult<Option<i64>> {
@@ -4813,6 +4977,13 @@ fn default_agents() -> AppResult<Vec<(&'static str, &'static str, &'static str, 
             0.2,
         ),
         (
+            "solo",
+            "单智能体",
+            "一个人完成全部工作：规划任务并亲自执行架构、写作、试读与修订",
+            require_default_prompt("solo")?,
+            0.5,
+        ),
+        (
             "story_architect",
             "故事架构 Agent",
             "负责统一维护创作基准、阶段大纲、角色与事实一致性",
@@ -5040,6 +5211,7 @@ fn invalidate_story_index_from_chapter_tx(
            (SELECT id FROM chapters WHERE project_id = ?1 AND chapter_no >= ?2)",
         params![project_id, chapter_no],
     )?;
+    crate::story_chronology::invalidate_tx(conn, project_id)?;
     // An entity registry entry without a surviving fact or event participant
     // came only from invalidated text and is no longer usable canon.
     conn.execute(
@@ -5064,6 +5236,60 @@ pub(crate) fn mark_story_bible_changed_tx(
         params![timestamp, project_id],
     )?;
     Ok(())
+}
+
+fn active_conversation_run_ids_tx(
+    conn: &Connection,
+    project_id: i64,
+    conversation_id: i64,
+) -> AppResult<Vec<i64>> {
+    let mut statement = conn.prepare(
+        "WITH RECURSIVE conversation_runs(id) AS (
+           SELECT id FROM workflow_runs WHERE project_id = ?1 AND conversation_id = ?2
+           UNION
+           SELECT child.id FROM workflow_runs child
+           JOIN conversation_runs parent ON child.parent_run_id = parent.id
+           WHERE child.project_id = ?1
+         )
+         SELECT run.id FROM workflow_runs run
+         JOIN conversation_runs scoped ON scoped.id = run.id
+         WHERE run.status IN ('running', 'streaming', 'cancellation_requested')
+         ORDER BY run.id",
+    )?;
+    let rows = statement.query_map(params![project_id, conversation_id], |row| row.get(0))?;
+    Ok(rows.collect::<Result<Vec<i64>, _>>()?)
+}
+
+fn active_project_run_ids_tx(conn: &Connection, project_id: i64) -> AppResult<Vec<i64>> {
+    let mut statement = conn.prepare(
+        "SELECT id FROM workflow_runs
+         WHERE project_id = ?1 AND status IN ('running', 'streaming', 'cancellation_requested')
+         ORDER BY id",
+    )?;
+    let rows = statement.query_map([project_id], |row| row.get(0))?;
+    Ok(rows.collect::<Result<Vec<i64>, _>>()?)
+}
+
+fn active_chapter_run_ids_tx(
+    conn: &Connection,
+    project_id: i64,
+    chapter_id: i64,
+) -> AppResult<Vec<i64>> {
+    let mut statement = conn.prepare(
+        "WITH RECURSIVE chapter_runs(id) AS (
+           SELECT id FROM workflow_runs WHERE project_id = ?1 AND chapter_id = ?2
+           UNION
+           SELECT child.id FROM workflow_runs child
+           JOIN chapter_runs parent ON child.parent_run_id = parent.id
+           WHERE child.project_id = ?1
+         )
+         SELECT run.id FROM workflow_runs run
+         JOIN chapter_runs scoped ON scoped.id = run.id
+         WHERE run.status IN ('running', 'streaming', 'cancellation_requested')
+         ORDER BY run.id",
+    )?;
+    let rows = statement.query_map(params![project_id, chapter_id], |row| row.get(0))?;
+    Ok(rows.collect::<Result<Vec<i64>, _>>()?)
 }
 
 fn foundation_categories_sql(stage: &str) -> &'static str {
@@ -5238,6 +5464,16 @@ fn delete_chapter_search_data_tx(
 }
 
 fn detach_artifact_references_tx(conn: &Connection, artifact_id: i64) -> AppResult<()> {
+    let project_id = conn
+        .query_row(
+            "SELECT project_id FROM chapters WHERE current_artifact_id = ?1 LIMIT 1",
+            [artifact_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    if let Some(project_id) = project_id {
+        crate::story_chronology::invalidate_tx(conn, project_id)?;
+    }
     // Keep nullable pointers valid when the database was created with an older
     // schema, and remove derived rows whose lifetime is the artifact's lifetime.
     for sql in [
@@ -5561,6 +5797,8 @@ fn map_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
         title: row.get(2)?,
         created_at: row.get(3)?,
         updated_at: row.get(4)?,
+        archived_at: row.get(5)?,
+        title_generation_attempted: row.get::<_, i64>(6)? != 0,
     })
 }
 
@@ -5909,16 +6147,498 @@ mod tests {
             .unwrap();
         assert_eq!(child.conversation_id, Some(first.id));
 
+        // 这个测试验证隔离与级联删除。运行中删除保护由独立用例覆盖，
+        // 因此先结束运行再删除会话。
+        state
+            .update_workflow_run(parent.id, "完成", "success", None, 1)
+            .unwrap();
+        state
+            .update_workflow_run(child.id, "完成", "success", None, 1)
+            .unwrap();
+
         // 删除会话会带走它的消息与运行。
         state.delete_conversation(project.id, second.id).unwrap();
-        assert!(state.list_messages(project.id, Some(second.id)).unwrap().is_empty());
+        assert!(state
+            .list_messages(project.id, Some(second.id))
+            .unwrap()
+            .is_empty());
         assert!(state
             .list_conversations(project.id)
             .unwrap()
             .iter()
             .all(|item| item.id != second.id));
-        // 至少保留一个会话。
-        assert!(state.delete_conversation(project.id, first.id).is_err());
+        state.delete_conversation(project.id, first.id).unwrap();
+        assert!(state.list_conversations(project.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deleting_last_conversation_is_allowed() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let state = AppState::from_path(temp.path().to_path_buf()).unwrap();
+        let project = state
+            .create_project(NewProject {
+                title: "删除最后会话".to_string(),
+                genre: "测试".to_string(),
+                target_words: 10_000,
+                premise: "测试".to_string(),
+            })
+            .unwrap();
+
+        if state.list_conversations(project.id).unwrap().is_empty() {
+            state.create_conversation(project.id, "唯一会话").unwrap();
+        }
+
+        for conversation in state.list_conversations(project.id).unwrap() {
+            state
+                .delete_conversation(project.id, conversation.id)
+                .unwrap();
+        }
+
+        assert!(state.list_conversations(project.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn new_conversation_uses_the_placeholder_and_allows_first_title_attempt() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let state = AppState::from_path(temp.path().to_path_buf()).unwrap();
+        let project = state
+            .create_project(NewProject {
+                title: "新建会话标题".to_string(),
+                genre: "测试".to_string(),
+                target_words: 10_000,
+                premise: "测试".to_string(),
+            })
+            .unwrap();
+        let conversation = state.create_conversation(project.id, "").unwrap();
+
+        assert_eq!(conversation.title, "新会话");
+        let flag_exists = state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM pragma_table_info('conversations')
+                        WHERE name = 'title_generation_attempted'
+                     )",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(AppError::from)
+            })
+            .unwrap();
+        assert!(
+            flag_exists,
+            "new conversations need a persistent title-attempt flag"
+        );
+        let attempted = state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT title_generation_attempted FROM conversations WHERE id = ?1",
+                    [conversation.id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(AppError::from)
+            })
+            .unwrap();
+        assert_eq!(attempted, 0);
+    }
+
+    #[test]
+    fn open_conversation_list_excludes_archived_rows() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let state = AppState::from_path(temp.path().to_path_buf()).unwrap();
+        let project = state
+            .create_project(NewProject {
+                title: "页签归档列表".to_string(),
+                genre: "测试".to_string(),
+                target_words: 10_000,
+                premise: "测试".to_string(),
+            })
+            .unwrap();
+        let open = state.create_conversation(project.id, "打开").unwrap();
+        let archived = state.create_conversation(project.id, "已归档").unwrap();
+        state
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE conversations SET archived_at = '2026-12-13T00:00:00Z' WHERE id = ?1",
+                    [archived.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let open_ids: Vec<i64> = state
+            .list_conversations(project.id)
+            .unwrap()
+            .into_iter()
+            .map(|conversation| conversation.id)
+            .collect();
+        assert_eq!(open_ids, vec![open.id]);
+    }
+
+    #[test]
+    fn archived_conversation_list_uses_activity_then_id_descending() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let state = AppState::from_path(temp.path().to_path_buf()).unwrap();
+        let project = state
+            .create_project(NewProject {
+                title: "历史会话排序".to_string(),
+                genre: "测试".to_string(),
+                target_words: 10_000,
+                premise: "测试".to_string(),
+            })
+            .unwrap();
+        let older = state.create_conversation(project.id, "较早").unwrap();
+        let tie_first = state
+            .create_conversation(project.id, "同时间较小 ID")
+            .unwrap();
+        let tie_second = state
+            .create_conversation(project.id, "同时间较大 ID")
+            .unwrap();
+        state
+            .with_conn(|conn| {
+                conn.execute("UPDATE conversations SET archived_at = '2026-12-13T00:00:00Z', updated_at = '2026-12-11T00:00:00Z' WHERE id = ?1", [older.id])?;
+                conn.execute("UPDATE conversations SET archived_at = '2026-12-13T00:00:00Z', updated_at = '2026-12-12T00:00:00Z' WHERE id = ?1", [tie_first.id])?;
+                conn.execute("UPDATE conversations SET archived_at = '2026-12-13T00:00:00Z', updated_at = '2026-12-12T00:00:00Z' WHERE id = ?1", [tie_second.id])?;
+                Ok(())
+            })
+            .unwrap();
+
+        let archived_ids: Vec<i64> = state
+            .list_archived_conversations(project.id)
+            .unwrap()
+            .into_iter()
+            .map(|conversation| conversation.id)
+            .collect();
+
+        assert_eq!(archived_ids, vec![tie_second.id, tie_first.id, older.id]);
+    }
+
+    #[test]
+    fn archive_and_restore_preserve_messages_runs_and_activity_time() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let state = AppState::from_path(temp.path().to_path_buf()).unwrap();
+        let project = state
+            .create_project(NewProject {
+                title: "会话归档恢复".to_string(),
+                genre: "测试".to_string(),
+                target_words: 10_000,
+                premise: "测试".to_string(),
+            })
+            .unwrap();
+        let conversation = state.create_conversation(project.id, "保留内容").unwrap();
+        let message = state
+            .insert_message_in_conversation(
+                project.id,
+                None,
+                conversation.id,
+                "user",
+                "保留这条消息",
+            )
+            .unwrap();
+        let run = state
+            .insert_workflow_run_with_meta(
+                project.id,
+                None,
+                "orchestrator",
+                "输入",
+                "输出",
+                "success",
+                None,
+                20,
+                None,
+                Some("orchestrator"),
+                "orchestrator",
+                Some("主 Agent"),
+                Some(conversation.id),
+            )
+            .unwrap();
+        state
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE conversations SET updated_at = '2026-12-10T00:00:00Z' WHERE id = ?1",
+                    [conversation.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let archived = state
+            .archive_conversation(project.id, conversation.id)
+            .unwrap();
+        assert!(archived.archived_at.is_some());
+        assert_eq!(archived.updated_at, "2026-12-10T00:00:00Z");
+        assert_eq!(
+            state
+                .list_messages(project.id, Some(conversation.id))
+                .unwrap()[0]
+                .id,
+            message.id
+        );
+        assert!(state
+            .list_workflow_runs(project.id)
+            .unwrap()
+            .iter()
+            .any(|item| item.id == run.id));
+
+        let restored = state
+            .restore_conversation(project.id, conversation.id)
+            .unwrap();
+        assert_eq!(restored.archived_at, None);
+        assert_eq!(restored.updated_at, "2026-12-10T00:00:00Z");
+        assert_eq!(
+            state.list_conversations(project.id).unwrap()[0].id,
+            conversation.id
+        );
+    }
+
+    #[test]
+    fn archiving_a_running_conversation_keeps_its_run_live_and_in_history() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let state = AppState::from_path(temp.path().to_path_buf()).unwrap();
+        let project = state
+            .create_project(NewProject {
+                title: "运行中归档".to_string(),
+                genre: "测试".to_string(),
+                target_words: 10_000,
+                premise: "测试".to_string(),
+            })
+            .unwrap();
+        let conversation = state.create_conversation(project.id, "后台运行").unwrap();
+        let run = state
+            .insert_workflow_run_with_meta(
+                project.id,
+                None,
+                "orchestrator",
+                "输入",
+                "",
+                "running",
+                None,
+                0,
+                None,
+                Some("orchestrator"),
+                "orchestrator",
+                Some("主 Agent"),
+                Some(conversation.id),
+            )
+            .unwrap();
+
+        state
+            .archive_conversation(project.id, conversation.id)
+            .unwrap();
+
+        assert!(state
+            .list_archived_conversations(project.id)
+            .unwrap()
+            .iter()
+            .any(|item| item.id == conversation.id));
+        assert_eq!(
+            state
+                .list_active_conversation_run_ids(project.id, conversation.id)
+                .unwrap(),
+            vec![run.id],
+        );
+        assert_eq!(state.get_workflow_run_v2(run.id).unwrap().status, "running");
+    }
+
+    #[test]
+    fn renaming_a_conversation_does_not_change_its_activity_time() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let state = AppState::from_path(temp.path().to_path_buf()).unwrap();
+        let project = state
+            .create_project(NewProject {
+                title: "标题不算交互".to_string(),
+                genre: "测试".to_string(),
+                target_words: 10_000,
+                premise: "测试".to_string(),
+            })
+            .unwrap();
+        let conversation = state.create_conversation(project.id, "旧标题").unwrap();
+        state
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE conversations SET updated_at = '2026-12-10T00:00:00Z' WHERE id = ?1",
+                    [conversation.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let renamed = state
+            .rename_conversation(project.id, conversation.id, "新标题")
+            .unwrap();
+
+        assert_eq!(renamed.title, "新标题");
+        assert_eq!(renamed.updated_at, "2026-12-10T00:00:00Z");
+    }
+
+    #[test]
+    fn inserting_a_message_advances_conversation_activity() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let state = AppState::from_path(temp.path().to_path_buf()).unwrap();
+        let project = state
+            .create_project(NewProject {
+                title: "消息更新时间".to_string(),
+                genre: "测试".to_string(),
+                target_words: 10_000,
+                premise: "测试".to_string(),
+            })
+            .unwrap();
+        let conversation = state.create_conversation(project.id, "消息").unwrap();
+        state
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE conversations SET updated_at = '2000-01-01T00:00:00Z' WHERE id = ?1",
+                    [conversation.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        state
+            .insert_message_in_conversation(project.id, None, conversation.id, "user", "新交互")
+            .unwrap();
+
+        assert_ne!(
+            state
+                .get_conversation(project.id, conversation.id)
+                .unwrap()
+                .updated_at,
+            "2000-01-01T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn completing_a_root_conversation_run_advances_conversation_activity() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let state = AppState::from_path(temp.path().to_path_buf()).unwrap();
+        let project = state
+            .create_project(NewProject {
+                title: "运行更新时间".to_string(),
+                genre: "测试".to_string(),
+                target_words: 10_000,
+                premise: "测试".to_string(),
+            })
+            .unwrap();
+        let conversation = state.create_conversation(project.id, "运行").unwrap();
+        let run = state
+            .insert_workflow_run_with_meta(
+                project.id,
+                None,
+                "orchestrator",
+                "输入",
+                "",
+                "running",
+                None,
+                0,
+                None,
+                Some("orchestrator"),
+                "orchestrator",
+                Some("主 Agent"),
+                Some(conversation.id),
+            )
+            .unwrap();
+        state
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE conversations SET updated_at = '2000-01-01T00:00:00Z' WHERE id = ?1",
+                    [conversation.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        state
+            .update_workflow_run(run.id, "完成", "success", None, 100)
+            .unwrap();
+
+        assert_ne!(
+            state
+                .get_conversation(project.id, conversation.id)
+                .unwrap()
+                .updated_at,
+            "2000-01-01T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn active_conversation_runs_must_finish_before_deletion() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let state = AppState::from_path(temp.path().to_path_buf()).unwrap();
+        let project = state
+            .create_project(NewProject {
+                title: "运行中的会话删除保护".to_string(),
+                genre: "测试".to_string(),
+                target_words: 10_000,
+                premise: "测试".to_string(),
+            })
+            .unwrap();
+        let target = state.create_conversation(project.id, "运行中").unwrap();
+        let fallback = state.create_conversation(project.id, "保留").unwrap();
+        let parent = state
+            .insert_workflow_run_with_meta(
+                project.id,
+                None,
+                "orchestrator",
+                "输入",
+                "",
+                "cancellation_requested",
+                None,
+                0,
+                None,
+                Some("orchestrator"),
+                "orchestrator",
+                Some("主 Agent"),
+                Some(target.id),
+            )
+            .unwrap();
+        let child = state
+            .insert_workflow_run_with_meta(
+                project.id,
+                None,
+                "draft",
+                "输入",
+                "",
+                "running",
+                None,
+                0,
+                Some(parent.id),
+                Some("draft"),
+                "subagent",
+                Some("草稿"),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(
+            state
+                .list_active_conversation_run_ids(project.id, target.id)
+                .unwrap(),
+            [parent.id, child.id]
+        );
+
+        let error = state
+            .delete_conversation(project.id, target.id)
+            .unwrap_err();
+
+        // 拒绝理由必须是「还有 Agent 任务没收尾」，不能是「至少保留一个会话」那一条。
+        let message = error.to_string();
+        assert!(
+            message.contains("任务"),
+            "删除会话应被活跃运行拦下，实际错误：{message}"
+        );
+        assert_eq!(
+            state.get_workflow_run_v2(parent.id).unwrap().status,
+            "cancellation_requested"
+        );
+        assert_eq!(
+            state.get_workflow_run_v2(child.id).unwrap().status,
+            "running"
+        );
+        assert_eq!(state.list_conversations(project.id).unwrap().len(), 2);
+        assert_eq!(
+            state.get_conversation(project.id, fallback.id).unwrap().id,
+            fallback.id
+        );
     }
 
     #[test]
@@ -6234,7 +6954,10 @@ mod tests {
         for key in crate::prompt_templates::BUILTIN_AGENT_KEYS {
             let stored = state.get_agent(key).unwrap();
             let runtime = state.get_execution_agent(key).unwrap();
-            assert_eq!(runtime.editable_system_prompt, stored.editable_system_prompt);
+            assert_eq!(
+                runtime.editable_system_prompt,
+                stored.editable_system_prompt
+            );
             assert_eq!(runtime.editable_role, stored.editable_role);
             assert_eq!(runtime.role, stored.role);
             if matches!(
@@ -6344,11 +7067,10 @@ mod tests {
             .unwrap();
         state
             .with_conn(|conn| {
-                let binding_count = conn.query_row(
-                    "SELECT COUNT(*) FROM project_genre_agents",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )?;
+                let binding_count =
+                    conn.query_row("SELECT COUNT(*) FROM project_genre_agents", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?;
                 assert_eq!(binding_count, 0);
                 for project_id in [urban_project.id, mystery_project.id] {
                     conn.execute(
@@ -6910,6 +7632,89 @@ mod tests {
     }
 
     #[test]
+    fn active_chapter_runs_must_finish_before_deletion() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let state = AppState::from_path(temp.path().to_path_buf()).unwrap();
+        let project = state
+            .create_project(NewProject {
+                title: "活动运行中的删章保护".to_string(),
+                genre: "玄幻".to_string(),
+                target_words: 100000,
+                premise: "测试".to_string(),
+            })
+            .unwrap();
+        let chapter = state.list_chapters(project.id).unwrap().remove(0);
+        let following = state
+            .create_chapter(NewChapter {
+                project_id: project.id,
+                title: Some("下一章".to_string()),
+            })
+            .unwrap();
+        let parent = state
+            .insert_workflow_run_with_meta(
+                project.id,
+                Some(chapter.id),
+                "orchestrator",
+                "输入",
+                "",
+                "cancellation_requested",
+                None,
+                0,
+                None,
+                Some("orchestrator"),
+                "orchestrator",
+                Some("主 Agent"),
+                None,
+            )
+            .unwrap();
+        let child = state
+            .insert_workflow_run_with_meta(
+                project.id,
+                Some(chapter.id),
+                "draft",
+                "输入",
+                "",
+                "running",
+                None,
+                0,
+                Some(parent.id),
+                Some("draft"),
+                "subagent",
+                Some("草稿"),
+                None,
+            )
+            .unwrap();
+
+        let error = state.delete_chapter(project.id, chapter.id).unwrap_err();
+
+        assert!(error.to_string().contains("Agent"));
+        assert_eq!(
+            state
+                .ensure_chapter(project.id, Some(chapter.id))
+                .unwrap()
+                .unwrap()
+                .id,
+            chapter.id
+        );
+        assert_eq!(
+            state.get_workflow_run_v2(parent.id).unwrap().status,
+            "cancellation_requested"
+        );
+        assert_eq!(
+            state.get_workflow_run_v2(child.id).unwrap().status,
+            "running"
+        );
+        assert_eq!(
+            state
+                .ensure_chapter(project.id, Some(following.id))
+                .unwrap()
+                .unwrap()
+                .chapter_no,
+            2
+        );
+    }
+
+    #[test]
     fn refuses_to_delete_current_chapter_body() {
         let temp = tempfile::NamedTempFile::new().unwrap();
         let state = AppState::from_path(temp.path().to_path_buf()).unwrap();
@@ -6941,6 +7746,129 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("当前正文不能删除"));
+    }
+
+    #[test]
+    fn active_chapter_run_prevents_deleting_its_source_artifact() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let state = AppState::from_path(temp.path().to_path_buf()).unwrap();
+        let project = state
+            .create_project(NewProject {
+                title: "活动试读中的版本删除保护".to_string(),
+                genre: "玄幻".to_string(),
+                target_words: 100000,
+                premise: "测试".to_string(),
+            })
+            .unwrap();
+        let chapter = state.list_chapters(project.id).unwrap().remove(0);
+        let source = state
+            .insert_artifact(
+                project.id,
+                Some(chapter.id),
+                "draft",
+                "草稿",
+                "待试读正文",
+                None,
+            )
+            .unwrap();
+        state
+            .insert_workflow_run(
+                project.id,
+                Some(chapter.id),
+                "review",
+                "试读",
+                "",
+                "running",
+                None,
+                0,
+            )
+            .unwrap();
+
+        let error = state.delete_artifact(project.id, source.id).unwrap_err();
+
+        assert!(error.to_string().contains("Agent"));
+        assert_eq!(state.get_artifact(source.id).unwrap().content, "待试读正文");
+    }
+
+    #[test]
+    fn active_chapter_run_prevents_clearing_its_history() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let state = AppState::from_path(temp.path().to_path_buf()).unwrap();
+        let project = state
+            .create_project(NewProject {
+                title: "活动修订中的历史清理保护".to_string(),
+                genre: "玄幻".to_string(),
+                target_words: 100000,
+                premise: "测试".to_string(),
+            })
+            .unwrap();
+        let chapter = state.list_chapters(project.id).unwrap().remove(0);
+        let source = state
+            .insert_artifact(
+                project.id,
+                Some(chapter.id),
+                "draft",
+                "草稿",
+                "修订来源正文",
+                None,
+            )
+            .unwrap();
+        state
+            .insert_workflow_run(
+                project.id,
+                Some(chapter.id),
+                "revision",
+                "修订",
+                "",
+                "running",
+                None,
+                0,
+            )
+            .unwrap();
+
+        let error = state
+            .clear_chapter_history(project.id, chapter.id, &[])
+            .unwrap_err();
+
+        assert!(error.to_string().contains("Agent"));
+        assert_eq!(
+            state.get_artifact(source.id).unwrap().content,
+            "修订来源正文"
+        );
+    }
+
+    #[test]
+    fn active_project_run_prevents_deleting_foundation_artifacts() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let state = AppState::from_path(temp.path().to_path_buf()).unwrap();
+        let project = state
+            .create_project(NewProject {
+                title: "活动架构任务中的设定删除保护".to_string(),
+                genre: "玄幻".to_string(),
+                target_words: 100000,
+                premise: "测试".to_string(),
+            })
+            .unwrap();
+        let source = state
+            .insert_artifact(project.id, None, "setting", "世界设定", "任务依据", None)
+            .unwrap();
+        state
+            .insert_workflow_run(
+                project.id,
+                None,
+                "story_architect",
+                "补充设定",
+                "",
+                "running",
+                None,
+                0,
+            )
+            .unwrap();
+
+        let error = state.delete_artifact(project.id, source.id).unwrap_err();
+
+        assert!(error.to_string().contains("Agent"));
+        assert_eq!(state.get_artifact(source.id).unwrap().content, "任务依据");
     }
 
     #[test]
@@ -7337,7 +8265,9 @@ mod tests {
         assert_eq!(state.list_approvals(project.id).unwrap().len(), 2);
         let jobs = state.list_derived_index_jobs(project.id).unwrap();
         assert_eq!(jobs.len(), 2);
-        assert!(jobs.iter().all(|job| job.source_artifact_id == Some(first.id)));
+        assert!(jobs
+            .iter()
+            .all(|job| job.source_artifact_id == Some(first.id)));
         let markdown = workflow::export_markdown(&state, project.id).unwrap();
         let (body, _) = markdown.split_once("## 章节工作记录").unwrap();
         assert!(body.contains("第一版正文"));
@@ -7556,6 +8486,68 @@ mod tests {
             .unwrap();
         assert_eq!(counts, (0, 0, 0, 0, 0));
         assert!(state.get_project(project.id).is_err());
+    }
+
+    #[test]
+    fn active_project_runs_must_finish_before_deletion() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let state = AppState::from_path(temp.path().to_path_buf()).unwrap();
+        let project = state
+            .create_project(NewProject {
+                title: "活动运行中的删书保护".to_string(),
+                genre: "玄幻".to_string(),
+                target_words: 100000,
+                premise: "测试".to_string(),
+            })
+            .unwrap();
+        let chapter = state.list_chapters(project.id).unwrap().remove(0);
+        let parent = state
+            .insert_workflow_run_with_meta(
+                project.id,
+                None,
+                "orchestrator",
+                "输入",
+                "",
+                "cancellation_requested",
+                None,
+                0,
+                None,
+                Some("orchestrator"),
+                "orchestrator",
+                Some("主 Agent"),
+                None,
+            )
+            .unwrap();
+        let child = state
+            .insert_workflow_run_with_meta(
+                project.id,
+                Some(chapter.id),
+                "draft",
+                "输入",
+                "",
+                "running",
+                None,
+                0,
+                Some(parent.id),
+                Some("draft"),
+                "subagent",
+                Some("草稿"),
+                None,
+            )
+            .unwrap();
+
+        let error = state.delete_project(project.id).unwrap_err();
+
+        assert!(error.to_string().contains("Agent"));
+        assert_eq!(state.get_project(project.id).unwrap().id, project.id);
+        assert_eq!(
+            state.get_workflow_run_v2(parent.id).unwrap().status,
+            "cancellation_requested"
+        );
+        assert_eq!(
+            state.get_workflow_run_v2(child.id).unwrap().status,
+            "running"
+        );
     }
 
     #[test]
@@ -8072,7 +9064,10 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(saved.allowed_skill_keys, vec!["continuity_and_agency".to_string()]);
+        assert_eq!(
+            saved.allowed_skill_keys,
+            vec!["continuity_and_agency".to_string()]
+        );
         assert!(!saved.allowed_skill_keys.contains(&"mystery".to_string()));
     }
 

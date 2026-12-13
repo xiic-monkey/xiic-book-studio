@@ -2,9 +2,10 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { ContinuityLibraryPanel } from "./ContinuityLibraryPanel";
-import type { Chapter, ProjectWorkspace, StoryEvent } from "../types";
+import type { ComponentProps } from "react";
+import type { Chapter, ProjectWorkspace, StoryEvent, StoryFact } from "../types";
 
-function renderLibrary(detail: ProjectWorkspace | null, focus: "events" | "chapter-memory" = "events") {
+function renderLibrary(detail: ProjectWorkspace | null, focus: ComponentProps<typeof ContinuityLibraryPanel>["focus"] = "events", overrides: Partial<ComponentProps<typeof ContinuityLibraryPanel>> = {}) {
   return renderToStaticMarkup(createElement(ContinuityLibraryPanel, {
     focus,
     detail,
@@ -20,6 +21,7 @@ function renderLibrary(detail: ProjectWorkspace | null, focus: "events" | "chapt
     onSelectEntity: vi.fn(),
     onOpenEntity: vi.fn(),
     onOpenChapter: vi.fn(),
+    ...overrides,
   }));
 }
 
@@ -45,6 +47,91 @@ describe("章节记忆", () => {
     expect(markup.indexOf("广播中断")).toBeLessThan(markup.indexOf("发现登记簿"));
     expect(markup).toContain("第一章引文");
     expect(markup.match(/查看正文/g)).toHaveLength(2);
+  });
+
+  it("世界观视图把倒叙排在前面，并保留时间未定的事件", () => {
+    const chapters = [
+      { id: 20, chapter_no: 1, current_artifact_id: 101 },
+      { id: 12, chapter_no: 10, current_artifact_id: 102 },
+    ] as Chapter[];
+    const story_events = [
+      { id: 1, title: "入城", narrative_chapter_id: 20, source_quote: "入城原文" },
+      { id: 2, title: "拜师", narrative_chapter_id: 12, source_quote: "拜师原文" },
+      { id: 3, title: "见旧友", narrative_chapter_id: 20 },
+    ] as StoryEvent[];
+    const detail = { chapters, story_events } as ProjectWorkspace;
+    const markup = renderLibrary(detail, "events", {
+      timelineView: "story",
+      chronology: {
+        status: "ready", approved_chapters: 2, indexed_chapters: 2, error: null,
+        sections: [{ ordered: true, order_is_partial: false, entries: [
+          { record_key: "event:2", label: "三日前", before: ["event:1"], evidence: null },
+          { record_key: "event:1", label: null, before: [], evidence: null },
+        ] }],
+      },
+    });
+    expect(markup).toMatch(/aria-pressed="true"[^>]*>世界观时间/);
+    expect(markup.indexOf("拜师")).toBeLessThan(markup.indexOf("入城"));
+    expect(markup.indexOf("时间未定")).toBeLessThan(markup.indexOf("见旧友"));
+    expect(markup).toContain("三日前");
+    expect(markup).toContain("第 10 章");
+    expect(markup).toContain("拜师原文");
+    expect(markup.match(/查看正文/g)).toHaveLength(3);
+  });
+
+  it("角色世界观视图保留角色选择和变化，不显示按章序计算的当前状态", () => {
+    const entity = { id: 12, kind: "character", name: "陆烬" } as NonNullable<ComponentProps<typeof ContinuityLibraryPanel>["selectedEntity"]>;
+    const fact = { id: 20, dimension: "injury", value: "手臂受伤", source_quote: "受伤原文" } as StoryFact;
+    const markup = renderLibrary(null, "character-timeline", {
+      entities: [entity], selectedEntity: entity, currentFacts: [fact],
+      timeline: [{ type: "fact", id: fact.id, chapterId: null, fact }], timelineView: "story",
+    });
+    expect(markup).toContain("陆烬");
+    expect(markup).toContain("受伤原文");
+    expect(markup).toContain("时间未定");
+    expect(markup).not.toContain('aria-label="当前状态"');
+  });
+
+  it("明确标记无法确定完整先后的时间段", () => {
+    const story_events = [
+      { id: 1, title: "拜师" }, { id: 2, title: "入城" },
+    ] as StoryEvent[];
+    const markup = renderLibrary({ chapters: [], story_events } as unknown as ProjectWorkspace, "events", {
+      timelineView: "story",
+      chronology: {
+        status: "ready", approved_chapters: 2, indexed_chapters: 2, error: null,
+        sections: [{ ordered: true, order_is_partial: true, entries: [
+          { record_key: "event:1", label: "景元二年", before: [], evidence: null },
+          { record_key: "event:2", label: "景元二年六月", before: [], evidence: null },
+        ] }],
+      },
+    });
+    expect(markup).toContain("部分记录先后未定");
+    expect(markup).toContain("景元二年六月");
+  });
+
+  it("不把互不相关的有序组编号成全局故事顺序", () => {
+    const story_events = [
+      { id: 1, title: "景元年间入城" }, { id: 2, title: "永安年间离乡" },
+    ] as StoryEvent[];
+    const markup = renderLibrary({ chapters: [], story_events } as unknown as ProjectWorkspace, "events", {
+      timelineView: "story",
+      chronology: {
+        status: "ready", approved_chapters: 2, indexed_chapters: 2, error: null,
+        sections: [
+          { ordered: true, order_is_partial: false, entries: [
+            { record_key: "event:1", label: "景元二年", before: [], evidence: null },
+          ] },
+          { ordered: true, order_is_partial: false, entries: [
+            { record_key: "event:2", label: "永安三年", before: [], evidence: null },
+          ] },
+        ],
+      },
+    });
+    expect(markup).toContain("组内表示已确认的先后");
+    expect(markup).toContain("不同组之间不代表先后");
+    expect(markup).not.toContain("时间段 1");
+    expect(markup).not.toContain("时间段 2");
   });
 
   it("展示章节交接记忆的分项内容与原文出处", () => {

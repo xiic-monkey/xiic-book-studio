@@ -13,6 +13,7 @@ use crate::{
 };
 
 pub(crate) const STORY_CHAPTER_JOB: &str = "story_chapter";
+pub(crate) const STORY_CHRONOLOGY_JOB: &str = "story_chronology";
 pub(crate) const SEARCH_CHAPTER_JOB: &str = "search_chapter";
 pub(crate) const SEARCH_PROJECT_JOB: &str = "search_project";
 
@@ -131,6 +132,39 @@ fn enqueue_chapter_job_tx(
             timestamp
         ],
     )?;
+    Ok(())
+}
+
+pub(crate) fn queue_chronology_prerequisites_tx(
+    conn: &Connection,
+    project_id: i64,
+) -> AppResult<()> {
+    let mut stmt = conn.prepare(
+        "SELECT c.id, c.current_artifact_id FROM chapters c
+         WHERE c.project_id = ?1 AND c.current_artifact_id IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM story_index_sources s
+           WHERE s.project_id = c.project_id AND s.chapter_id = c.id
+           AND s.source_artifact_id = c.current_artifact_id AND s.status = 'success')
+         AND NOT EXISTS (SELECT 1 FROM derived_index_jobs j
+           WHERE j.project_id = c.project_id AND j.chapter_id = c.id AND j.job_type = ?2
+           AND j.source_artifact_id = c.current_artifact_id AND j.status IN ('pending', 'running'))",
+    )?;
+    let chapters = stmt
+        .query_map(params![project_id, STORY_CHAPTER_JOB], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<Result<Vec<(i64, i64)>, _>>()?;
+    let timestamp = now();
+    for (chapter_id, artifact_id) in chapters {
+        enqueue_chapter_job_tx(
+            conn,
+            project_id,
+            chapter_id,
+            artifact_id,
+            STORY_CHAPTER_JOB,
+            &timestamp,
+        )?;
+    }
     Ok(())
 }
 
@@ -429,6 +463,7 @@ async fn process_next_job(state: &AppState) -> AppResult<bool> {
                 .await
                 .map(|_| ())
         }
+        STORY_CHRONOLOGY_JOB => crate::story_chronology::run(state, &job).await,
         SEARCH_CHAPTER_JOB => {
             let chapter_id = job
                 .chapter_id
@@ -456,10 +491,20 @@ fn claim_next_job(state: &AppState) -> AppResult<Option<DerivedIndexJob>> {
         let result = (|| {
             let mut stmt = conn.prepare(&format!(
                 "{JOB_SELECT}
-                 WHERE status = 'pending' AND next_attempt_at <= ?1
+                 AS job WHERE status = 'pending' AND next_attempt_at <= ?1
+                   AND (job_type <> ?2 OR NOT EXISTS (
+                     SELECT 1 FROM derived_index_jobs prerequisite
+                     WHERE prerequisite.project_id = job.project_id AND prerequisite.job_type = ?3
+                       AND prerequisite.status IN ('pending', 'running')
+                   ))
                  ORDER BY next_attempt_at ASC, id ASC LIMIT 1"
             ))?;
-            let job = stmt.query_row(params![now()], map_job).optional()?;
+            let job = stmt
+                .query_row(
+                    params![now(), STORY_CHRONOLOGY_JOB, STORY_CHAPTER_JOB],
+                    map_job,
+                )
+                .optional()?;
             let Some(mut job) = job else {
                 return Ok(None);
             };
@@ -493,27 +538,16 @@ fn claim_next_job(state: &AppState) -> AppResult<Option<DerivedIndexJob>> {
 }
 
 fn claimed_job_is_current(state: &AppState, job: &DerivedIndexJob) -> AppResult<bool> {
-    state.with_conn(|conn| {
-        let current = conn
-            .query_row(
-                "SELECT status, attempt_count, updated_at
-                 FROM derived_index_jobs WHERE id = ?1",
-                params![job.id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        Ok(current.is_some_and(|(status, attempt_count, updated_at)| {
-            status == "running"
-                && attempt_count == job.attempt_count
-                && updated_at == job.updated_at
-        }))
-    })
+    state.with_conn(|conn| job_claim_matches(conn, job))
+}
+
+pub(crate) fn job_claim_matches(conn: &Connection, job: &DerivedIndexJob) -> AppResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM derived_index_jobs WHERE id = ?1 AND status = 'running'
+         AND attempt_count = ?2 AND updated_at = ?3)",
+        params![job.id, job.attempt_count, job.updated_at],
+        |row| row.get(0),
+    )?)
 }
 
 fn finalize_job(state: &AppState, job: &DerivedIndexJob, result: AppResult<()>) -> AppResult<()> {
@@ -732,7 +766,10 @@ fn now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::NewProject;
+    use crate::{
+        models::{NewProject, StoryChronologyStatus},
+        story_chronology,
+    };
 
     fn state_with_project() -> (tempfile::NamedTempFile, AppState, i64) {
         let temp = tempfile::NamedTempFile::new().unwrap();
@@ -746,6 +783,205 @@ mod tests {
             })
             .unwrap();
         (temp, state, project.id)
+    }
+
+    #[tokio::test]
+    async fn chronology_waits_for_chapters_and_ignores_inflight_results_after_body_replacement() {
+        let (_temp, state, project_id) = state_with_project();
+        let chapter = state.list_chapters(project_id).unwrap().remove(0);
+        let body = "景元元年，陆烬终于走进城中。";
+        let artifact = state
+            .insert_artifact(project_id, Some(chapter.id), "draft", "正文", body, None)
+            .unwrap();
+        state
+            .approve_stage(project_id, "draft", artifact.id, "采用")
+            .unwrap();
+        assert!(matches!(
+            story_chronology::read(&state, project_id).unwrap().status,
+            StoryChronologyStatus::NotGenerated
+        ));
+        assert!(state
+            .list_derived_index_jobs(project_id)
+            .unwrap()
+            .iter()
+            .all(|job| job.job_type != STORY_CHRONOLOGY_JOB));
+
+        story_chronology::request(&state, project_id).unwrap();
+        let chapter_job = claim_next_job(&state).unwrap().unwrap();
+        assert_eq!(chapter_job.job_type, STORY_CHAPTER_JOB);
+        let search_job = claim_next_job(&state).unwrap().unwrap();
+        assert_eq!(search_job.job_type, SEARCH_CHAPTER_JOB);
+        assert!(claim_next_job(&state).unwrap().is_none());
+
+        let indexed = story_index::IndexedChapter {
+            entities: vec![],
+            facts: vec![],
+            events: vec![story_index::IndexedEvent {
+                title: "入城".into(),
+                kind: "travel".into(),
+                status: "occurred".into(),
+                story_time: String::new(),
+                summary: "陆烬走进城中。".into(),
+                evidence_quote: body.into(),
+                participants: vec![],
+            }],
+        };
+        state
+            .replace_story_index_chapter_cas(
+                project_id,
+                chapter.id,
+                artifact.id,
+                &chapter_memory::source_text_hash(body),
+                story_index::NORMALIZATION_VERSION,
+                &indexed,
+            )
+            .unwrap();
+        finalize_job(&state, &chapter_job, Ok(())).unwrap();
+        finalize_job(&state, &search_job, Ok(())).unwrap();
+        let job = claim_next_job(&state).unwrap().unwrap();
+        assert_eq!(job.job_type, STORY_CHRONOLOGY_JOB);
+
+        let response = |input: &str| {
+            let batch: serde_json::Value = serde_json::from_str(input).unwrap();
+            serde_json::json!({"clues": [{"record_key": batch[0]["record_key"], "quote": body, "label": "景元元年", "date": {"calendar": "景元", "year": 1}}]}).to_string()
+        };
+        story_chronology::run_with(&state, &job, |input| {
+            std::future::ready(Ok(response(&input)))
+        })
+        .await
+        .unwrap();
+        finalize_job(&state, &job, Ok(())).unwrap();
+        let result = story_chronology::read(&state, project_id).unwrap();
+        assert!(matches!(result.status, StoryChronologyStatus::Ready));
+        assert_eq!(
+            result.sections[0].entries[0].label.as_deref(),
+            Some("景元元年")
+        );
+
+        story_chronology::request(&state, project_id).unwrap();
+        let job = claim_next_job(&state).unwrap().unwrap();
+        story_chronology::run_with(&state, &job, |input| {
+            let revised = state
+                .insert_artifact(
+                    project_id,
+                    Some(chapter.id),
+                    "revision",
+                    "换稿",
+                    "新正文，没有注明时间。",
+                    None,
+                )
+                .unwrap();
+            state
+                .approve_stage(project_id, "revision", revised.id, "采用")
+                .unwrap();
+            std::future::ready(Ok(response(&input)))
+        })
+        .await
+        .unwrap();
+        finalize_job(&state, &job, Ok(())).unwrap();
+        let result = story_chronology::read(&state, project_id).unwrap();
+        assert!(matches!(result.status, StoryChronologyStatus::Pending));
+        assert!(result.sections.is_empty());
+        let jobs = state.list_derived_index_jobs(project_id).unwrap();
+        assert_eq!(
+            jobs.iter()
+                .filter(|job| job.job_type == STORY_CHRONOLOGY_JOB)
+                .count(),
+            1
+        );
+        assert_eq!(
+            claim_next_job(&state).unwrap().unwrap().job_type,
+            STORY_CHAPTER_JOB
+        );
+    }
+
+    #[test]
+    fn failed_chronology_can_be_requeued_without_replacing_chapter_jobs() {
+        let (_temp, state, project_id) = state_with_project();
+        story_chronology::request(&state, project_id).unwrap();
+        let job = claim_next_job(&state).unwrap().unwrap();
+        finalize_job(
+            &state,
+            &job,
+            Err(AppError::Validation("缺少 API Key".into())),
+        )
+        .unwrap();
+        let failed = story_chronology::read(&state, project_id).unwrap();
+        assert!(matches!(failed.status, StoryChronologyStatus::Failed));
+        assert!(failed.error.unwrap().contains("API Key"));
+        story_chronology::request(&state, project_id).unwrap();
+        let retried = claim_next_job(&state).unwrap().unwrap();
+        assert_eq!(retried.id, job.id);
+        assert_eq!(retried.attempt_count, 1);
+    }
+
+    #[test]
+    fn replacing_an_earlier_body_requeues_following_chapter_indexes_before_chronology() {
+        let (_temp, state, project_id) = state_with_project();
+        let first = state.list_chapters(project_id).unwrap().remove(0);
+        let second = state
+            .create_chapter(crate::models::NewChapter {
+                project_id,
+                title: Some("第二章".into()),
+            })
+            .unwrap();
+        for chapter in [&first, &second] {
+            let body = "正文里的事件。";
+            let artifact = state
+                .insert_artifact(project_id, Some(chapter.id), "draft", "正文", body, None)
+                .unwrap();
+            state
+                .approve_stage(project_id, "draft", artifact.id, "采用")
+                .unwrap();
+            state
+                .replace_story_index_chapter_cas(
+                    project_id,
+                    chapter.id,
+                    artifact.id,
+                    &chapter_memory::source_text_hash(body),
+                    story_index::NORMALIZATION_VERSION,
+                    &story_index::IndexedChapter {
+                        entities: vec![],
+                        events: vec![],
+                        facts: vec![],
+                    },
+                )
+                .unwrap();
+        }
+        while let Some(job) = claim_next_job(&state).unwrap() {
+            finalize_job(&state, &job, Ok(())).unwrap();
+        }
+        story_chronology::request(&state, project_id).unwrap();
+        let initial = claim_next_job(&state).unwrap().unwrap();
+        assert_eq!(initial.job_type, STORY_CHRONOLOGY_JOB);
+        finalize_job(&state, &initial, Ok(())).unwrap();
+
+        let revision = state
+            .insert_artifact(
+                project_id,
+                Some(first.id),
+                "revision",
+                "换稿",
+                "改写第一章。",
+                None,
+            )
+            .unwrap();
+        state
+            .approve_stage(project_id, "revision", revision.id, "采用")
+            .unwrap();
+        let mut reindexed = Vec::new();
+        loop {
+            let job = claim_next_job(&state).unwrap().unwrap();
+            if job.job_type == STORY_CHRONOLOGY_JOB {
+                break;
+            }
+            if job.job_type == STORY_CHAPTER_JOB {
+                reindexed.push(job.chapter_id.unwrap());
+            }
+            finalize_job(&state, &job, Ok(())).unwrap();
+        }
+        reindexed.sort_unstable();
+        assert_eq!(reindexed, [first.id, second.id]);
     }
 
     #[test]

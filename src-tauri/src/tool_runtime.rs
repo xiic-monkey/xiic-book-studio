@@ -8,7 +8,7 @@ use crate::{
     error::{AppError, AppResult},
     models::{
         ActionProposal, Agent, AgentToolDefinition, ChapterSplitPlanRequest, ReferenceSelection,
-        SaveChapterPlan, SaveCanonEntry, Stage, StoryContextSearchInput, ToolCall, ToolKind,
+        SaveCanonEntry, SaveChapterPlan, Stage, StoryContextSearchInput, ToolCall, ToolKind,
         ToolProtocol, ToolResult,
     },
     quality, workflow,
@@ -104,7 +104,7 @@ pub fn definitions_for_agent(
         // specialist so old agent configurations do not silently fall back to Markdown.
         .filter(|definition| {
             agent.has_tool(&definition.key)
-                || (agent.stage == "story_architect"
+                || (matches!(agent.stage.as_str(), "story_architect" | "solo")
                     && matches!(stage, Stage::Setting | Stage::Outline | Stage::Characters)
                     && matches!(
                         definition.key.as_str(),
@@ -624,8 +624,12 @@ fn canonical_tool_key(tool_key: &str) -> &str {
         agent_tools::LEGACY_CREATE_KNOWLEDGE_CARD => agent_tools::CREATE_CANON_ENTRY,
         agent_tools::LEGACY_UPDATE_KNOWLEDGE_CARD => agent_tools::UPDATE_CANON_ENTRY,
         agent_tools::LEGACY_PROPOSE_KNOWLEDGE_CARD => agent_tools::PROPOSE_CANON_ENTRY,
-        agent_tools::LEGACY_PROPOSE_UPDATE_KNOWLEDGE_CARD => agent_tools::PROPOSE_UPDATE_CANON_ENTRY,
-        agent_tools::LEGACY_PROPOSE_DELETE_KNOWLEDGE_CARD => agent_tools::PROPOSE_DELETE_CANON_ENTRY,
+        agent_tools::LEGACY_PROPOSE_UPDATE_KNOWLEDGE_CARD => {
+            agent_tools::PROPOSE_UPDATE_CANON_ENTRY
+        }
+        agent_tools::LEGACY_PROPOSE_DELETE_KNOWLEDGE_CARD => {
+            agent_tools::PROPOSE_DELETE_CANON_ENTRY
+        }
         other => other,
     }
 }
@@ -745,16 +749,12 @@ fn validate_schema_value(schema: &Value, value: &Value, path: &str) -> AppResult
                 .ok_or_else(|| AppError::Validation(format!("{path} 必须是数组")))?;
             if let Some(max) = schema.get("maxItems").and_then(Value::as_u64) {
                 if values.len() as u64 > max {
-                    return Err(AppError::Validation(format!(
-                        "{path} 条目数超过上限 {max}"
-                    )));
+                    return Err(AppError::Validation(format!("{path} 条目数超过上限 {max}")));
                 }
             }
             if let Some(min) = schema.get("minItems").and_then(Value::as_u64) {
                 if (values.len() as u64) < min {
-                    return Err(AppError::Validation(format!(
-                        "{path} 条目数不足下限 {min}"
-                    )));
+                    return Err(AppError::Validation(format!("{path} 条目数不足下限 {min}")));
                 }
             }
             if let Some(item_schema) = schema.get("items") {
@@ -915,9 +915,10 @@ pub(crate) async fn execute_call(
             // 提交型工具：结构化数据走工具参数，不要求模型把 JSON 写进回复文本。
             // 缺 issues 必须报错：空列表是合法的「没有问题」，但没有 issues
             // 字段说明这次提交根本没按契约来，不能当成提交成功。
-            let raw = call.arguments.get("issues").cloned().ok_or_else(|| {
-                AppError::Validation("提交的问题缺少 issues 数组".to_string())
-            })?;
+            let raw =
+                call.arguments.get("issues").cloned().ok_or_else(|| {
+                    AppError::Validation("提交的问题缺少 issues 数组".to_string())
+                })?;
             let issues: Vec<crate::models::ReviewIssue> =
                 serde_json::from_value(raw).map_err(|error| {
                     AppError::Validation(format!("提交的问题列表格式不正确：{error}"))
@@ -1157,9 +1158,7 @@ pub(crate) async fn execute_call(
         }
         agent_tools::UPDATE_CANON_ENTRY | agent_tools::PROPOSE_UPDATE_CANON_ENTRY => {
             let card_id = required_i64(&call.arguments, "card_id")?;
-            let card = context
-                .state
-                .get_canon_entry(context.project_id, card_id)?;
+            let card = context.state.get_canon_entry(context.project_id, card_id)?;
             if is_direct_story_architect_run(context) {
                 let category = required_string(&call.arguments, "category")?;
                 validate_story_architect_card_category(context.stage, &category)?;
@@ -1194,9 +1193,7 @@ pub(crate) async fn execute_call(
         }
         agent_tools::PROPOSE_DELETE_CANON_ENTRY => {
             let card_id = required_i64(&call.arguments, "card_id")?;
-            let card = context
-                .state
-                .get_canon_entry(context.project_id, card_id)?;
+            let card = context.state.get_canon_entry(context.project_id, card_id)?;
             create_proposal(
                 context,
                 "canon_entry_delete",
@@ -1220,7 +1217,8 @@ pub(crate) async fn execute_call(
 }
 
 fn is_direct_story_architect_run(context: &ToolExecutionContext<'_>) -> bool {
-    context.agent.stage == "story_architect"
+    // 单智能体扮演故事架构角色时同样直接写结构化资料：它就是那个角色。
+    matches!(context.agent.stage.as_str(), "story_architect" | "solo")
         && context.run_id.is_some()
         && matches!(
             context.stage,

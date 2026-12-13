@@ -21,3 +21,12 @@ src-tauri/resources/sqlite-vec/vec0.dylib
 src-tauri/resources/web-search-mcp/
 .workbuddy
 .zcode/
+/.openidea/
+/.superpowers/
+/.idea/
+/src-tauri/gen/schemas/
+
+# 一次性图标试验件与源图，不进仓库（生成后的图标已入库）
+src-tauri/icons/icon-border-test*.png
+src-tauri/icons/icon-source.png
+src-tauri/icons/icon-placeholder-legacy.png

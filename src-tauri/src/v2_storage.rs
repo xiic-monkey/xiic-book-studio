@@ -14,7 +14,7 @@ use crate::{
     },
 };
 
-const V2_SCHEMA_VERSION: i64 = 14;
+const V2_SCHEMA_VERSION: i64 = 17;
 
 pub(crate) fn migrate(state: &AppState) -> AppResult<()> {
     state.with_conn(|conn| {
@@ -85,9 +85,73 @@ pub(crate) fn migrate(state: &AppState) -> AppResult<()> {
             apply_migration(conn, 14, migrate_v14)?;
             current = 14;
         }
+        if current < 15 {
+            apply_migration(conn, 15, migrate_v15)?;
+            current = 15;
+        }
+        if current < 16 {
+            apply_migration(conn, 16, migrate_v16)?;
+            current = 16;
+        }
+        if current < 17 {
+            apply_migration(conn, 17, migrate_v17)?;
+            current = 17;
+        }
         debug_assert!(V2_SCHEMA_VERSION >= current);
         Ok(())
     })
+}
+
+/// v16：单智能体。新增内置 Agent 行，老库升级后也要能选到它。
+///
+/// 单智能体拥有全部写作 Skill 许可与全部工具，因此单独写入一套默认工具键。
+fn migrate_v16(conn: &Connection) -> AppResult<()> {
+    let prompt = crate::prompt_templates::require_default_prompt("solo")?;
+    conn.execute(
+        "INSERT INTO agents (stage, name, role, system_prompt, temperature)
+         VALUES ('solo', '单智能体', '一个人完成全部工作：规划任务并亲自执行架构、写作、试读与修订', ?1, 0.5)
+         ON CONFLICT(stage) DO NOTHING",
+        params![prompt],
+    )?;
+    Ok(())
+}
+
+/// v17：会话可归档，标题生成只尝试一次，updated_at 表示最后交互时间。
+fn migrate_v17(conn: &Connection) -> AppResult<()> {
+    if !column_exists(conn, "conversations", "archived_at")? {
+        conn.execute_batch("ALTER TABLE conversations ADD COLUMN archived_at TEXT;")?;
+    }
+    if !column_exists(conn, "conversations", "title_generation_attempted")? {
+        // 现有标题已经在使用中：升级时保留它们，不在下一轮聊天时重命名旧会话。
+        conn.execute_batch(
+            "ALTER TABLE conversations
+             ADD COLUMN title_generation_attempted INTEGER NOT NULL DEFAULT 1;",
+        )?;
+    }
+    conn.execute(
+        "UPDATE conversations
+         SET updated_at = max(
+             updated_at,
+             coalesce((SELECT MAX(created_at) FROM messages
+                       WHERE messages.conversation_id = conversations.id), updated_at),
+             coalesce((SELECT MAX(created_at) FROM workflow_runs
+                       WHERE workflow_runs.conversation_id = conversations.id
+                         AND workflow_runs.parent_run_id IS NULL), updated_at)
+         )",
+        [],
+    )?;
+    Ok(())
+}
+
+fn migrate_v15(conn: &Connection) -> AppResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS story_chronologies (
+            project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL DEFAULT 0,
+            result_json TEXT
+         );",
+    )?;
+    Ok(())
 }
 
 /// v14：多会话并行。会话是一本书里的独立对话线程，
@@ -783,6 +847,30 @@ impl AppState {
         })
     }
 
+    /// 更新流式输出而不覆盖已经提交的取消请求或终态。
+    pub fn update_workflow_run_progress(
+        &self,
+        run_id: i64,
+        output: &str,
+        status: &str,
+        elapsed_ms: i64,
+    ) -> AppResult<WorkflowRun> {
+        if !matches!(status, "running" | "streaming") {
+            return Err(AppError::Validation(
+                "运行进度状态必须是 running 或 streaming".to_string(),
+            ));
+        }
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE workflow_runs
+                 SET output = ?1, status = ?2, error = NULL, elapsed_ms = ?3
+                 WHERE id = ?4 AND status IN ('running', 'streaming')",
+                params![output, status, elapsed_ms, run_id],
+            )?;
+            query_workflow_run_tx(conn, run_id)
+        })
+    }
+
     pub fn list_child_workflow_runs(&self, parent_run_id: i64) -> AppResult<Vec<WorkflowRun>> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -848,6 +936,154 @@ impl AppState {
                 .optional()?
                 .is_some())
         })
+    }
+
+    /// 仅将活跃运行标记为取消中，并与取消事件一并提交。
+    /// 重复取消和对已结束运行的迟到取消都不会追加事件或改写终态。
+    pub fn request_workflow_run_cancellation(
+        &self,
+        run_id: i64,
+        message: &str,
+    ) -> AppResult<WorkflowRun> {
+        let (run, event) = self.with_conn(|conn| {
+            let tx = Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE workflow_runs
+                 SET status = 'cancellation_requested', error = ?1
+                 WHERE id = ?2 AND status IN ('running', 'streaming')",
+                params![message, run_id],
+            )?;
+            let run = query_workflow_run_tx(&tx, run_id)?;
+            let event = if changed == 1 {
+                Some(insert_run_event_tx(
+                    &tx,
+                    run.id,
+                    run.project_id,
+                    run.chapter_id,
+                    "cancellation_requested",
+                    "",
+                    "cancellation_requested",
+                    Some(message),
+                )?)
+            } else {
+                None
+            };
+            tx.commit()?;
+            Ok((run, event))
+        })?;
+        if let Some(event) = event {
+            let _ = self.run_event_tx.send(event);
+        }
+        Ok(run)
+    }
+
+    /// 以条件状态迁移完成一次运行，并在同一事务写入提案警告和唯一终态事件。
+    /// 取消请求若先提交，则运行只能收口为 cancelled；成功先提交时，迟到取消不会改写它。
+    pub fn finish_workflow_run(
+        &self,
+        run_id: i64,
+        output: &str,
+        requested_status: &str,
+        error: Option<&str>,
+        elapsed_ms: i64,
+        proposal_warning: Option<&str>,
+    ) -> AppResult<WorkflowRun> {
+        if !matches!(requested_status, "success" | "failed" | "cancelled") {
+            return Err(AppError::Validation(
+                "运行收口状态必须是 success、failed 或 cancelled".to_string(),
+            ));
+        }
+
+        let (run, events) = self.with_conn(|conn| {
+            let tx = Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+            let current = query_workflow_run_tx(&tx, run_id)?;
+            let final_status = match current.status.as_str() {
+                "running" | "streaming" => requested_status,
+                "cancellation_requested" => "cancelled",
+                "success" | "failed" | "cancelled" => {
+                    tx.commit()?;
+                    return Ok((current, Vec::new()));
+                }
+                _ => {
+                    return Err(AppError::Validation(format!(
+                        "运行当前状态不能收口：{}",
+                        current.status
+                    )))
+                }
+            };
+            let final_error = if final_status == "cancelled" {
+                Some("用户请求取消")
+            } else if requested_status == "cancelled" {
+                error.or(Some("Agent 运行已取消"))
+            } else {
+                error
+            };
+            let changed = tx.execute(
+                "UPDATE workflow_runs
+                 SET output = ?1, status = ?2, error = ?3, elapsed_ms = ?4
+                 WHERE id = ?5 AND status = ?6",
+                params![
+                    output,
+                    final_status,
+                    final_error,
+                    elapsed_ms,
+                    run_id,
+                    current.status
+                ],
+            )?;
+            if changed != 1 {
+                let latest = query_workflow_run_tx(&tx, run_id)?;
+                tx.commit()?;
+                return Ok((latest, Vec::new()));
+            }
+
+            let run = query_workflow_run_tx(&tx, run_id)?;
+            if run.parent_run_id.is_none() {
+                if let Some(conversation_id) = run.conversation_id {
+                    tx.execute(
+                        "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
+                        params![Utc::now().to_rfc3339(), conversation_id],
+                    )?;
+                }
+            }
+
+            let mut events = Vec::with_capacity(2);
+            if final_status == "success" {
+                if let Some(warning) = proposal_warning {
+                    events.push(insert_run_event_tx(
+                        &tx,
+                        run.id,
+                        run.project_id,
+                        run.chapter_id,
+                        "proposal_warning",
+                        "",
+                        "success",
+                        Some(warning),
+                    )?);
+                }
+            }
+            let event_kind = if final_status == "success" {
+                "completed"
+            } else {
+                final_status
+            };
+            events.push(insert_run_event_tx(
+                &tx,
+                run.id,
+                run.project_id,
+                run.chapter_id,
+                event_kind,
+                "",
+                final_status,
+                final_error,
+            )?);
+            tx.commit()?;
+            Ok((run, events))
+        })?;
+        for event in events {
+            let _ = self.run_event_tx.send(event);
+        }
+        Ok(run)
     }
 
     pub fn insert_prepared_context(
@@ -1875,7 +2111,83 @@ fn map_action_proposal(row: &rusqlite::Row<'_>) -> rusqlite::Result<ActionPropos
 }
 
 const RUN_EVENT_SELECT: &str = "SELECT id, run_id, project_id, chapter_id, stage, sequence, kind,
-    delta, status, error, tool_key, tool_invocation_id, elapsed_ms, parent_run_id, agent_key, agent_role, task_title, created_at FROM agent_run_events";
+    delta, status, error, tool_key, tool_invocation_id, elapsed_ms, parent_run_id, agent_key, agent_role, task_title, created_at,
+    COALESCE(
+        (SELECT conversation_id FROM workflow_runs WHERE id = agent_run_events.parent_run_id),
+        (SELECT conversation_id FROM workflow_runs WHERE id = agent_run_events.run_id)
+    ) FROM agent_run_events";
+
+fn query_workflow_run_tx(conn: &Connection, run_id: i64) -> AppResult<WorkflowRun> {
+    conn.query_row(
+        "SELECT id, project_id, chapter_id, stage, input, output, status, error,
+                elapsed_ms, created_at, parent_run_id, agent_key, run_kind, task_title,
+                conversation_id
+         FROM workflow_runs WHERE id = ?1",
+        [run_id],
+        |row| {
+            Ok(WorkflowRun {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                chapter_id: row.get(2)?,
+                stage: row.get(3)?,
+                input: row.get(4)?,
+                output: row.get(5)?,
+                status: row.get(6)?,
+                error: row.get(7)?,
+                elapsed_ms: row.get(8)?,
+                created_at: row.get(9)?,
+                parent_run_id: row.get(10)?,
+                agent_key: row.get(11)?,
+                run_kind: row.get(12)?,
+                task_title: row.get(13)?,
+                conversation_id: row.get(14)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| AppError::Validation("Agent 运行不存在".to_string()))
+}
+
+fn insert_run_event_tx(
+    conn: &Connection,
+    run_id: i64,
+    project_id: i64,
+    chapter_id: Option<i64>,
+    kind: &str,
+    delta: &str,
+    status: &str,
+    error: Option<&str>,
+) -> AppResult<RunEvent> {
+    let sequence: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(sequence), 0) + 1 FROM agent_run_events WHERE run_id = ?1",
+        [run_id],
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "INSERT INTO agent_run_events
+            (run_id, project_id, chapter_id, stage, sequence, kind, delta, status, error,
+             tool_key, tool_invocation_id, elapsed_ms, parent_run_id, agent_key, agent_role,
+             task_title, created_at)
+         VALUES (?1, ?2, ?3, COALESCE((SELECT stage FROM workflow_runs WHERE id = ?1), ''),
+                 ?4, ?5, ?6, ?7, ?8, NULL, NULL, NULL,
+                 (SELECT parent_run_id FROM workflow_runs WHERE id = ?1),
+                 (SELECT agent_key FROM workflow_runs WHERE id = ?1),
+                 (SELECT agent_key FROM workflow_runs WHERE id = ?1),
+                 (SELECT task_title FROM workflow_runs WHERE id = ?1), ?9)",
+        params![
+            run_id,
+            project_id,
+            chapter_id,
+            sequence,
+            kind,
+            delta,
+            status,
+            error,
+            Utc::now().to_rfc3339(),
+        ],
+    )?;
+    query_run_event(conn, conn.last_insert_rowid())
+}
 
 fn query_run_event(conn: &Connection, id: i64) -> AppResult<RunEvent> {
     conn.query_row(
@@ -1905,6 +2217,7 @@ fn map_run_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunEvent> {
         agent_role: row.get(15)?,
         task_title: row.get(16)?,
         created_at: row.get(17)?,
+        conversation_id: row.get(18)?,
     })
 }
 
@@ -2023,6 +2336,101 @@ mod tests {
         assert_eq!(enabled, 0);
     }
 
+    #[test]
+    fn migrate_v17_adds_archive_state() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let state = AppState::from_path(file.path().to_path_buf()).unwrap();
+        let project = state
+            .create_project(NewProject {
+                title: "会话迁移测试".to_string(),
+                genre: "测试".to_string(),
+                target_words: 10_000,
+                premise: "保留旧会话数据".to_string(),
+            })
+            .unwrap();
+        let conversation = state.create_conversation(project.id, "旧会话标题").unwrap();
+        state
+            .insert_message_in_conversation(project.id, None, conversation.id, "user", "旧消息")
+            .unwrap();
+        let run = state
+            .insert_workflow_run_with_meta(
+                project.id,
+                None,
+                "orchestrator",
+                "旧输入",
+                "旧输出",
+                "success",
+                None,
+                1,
+                None,
+                Some("orchestrator"),
+                "orchestrator",
+                Some("主 Agent"),
+                Some(conversation.id),
+            )
+            .unwrap();
+
+        // Put the initialized database back into its v16 shape so this exercises
+        // the same upgrade path as an existing user's database.
+        state
+            .with_conn(|conn| {
+                if column_exists(conn, "conversations", "archived_at")? {
+                    conn.execute_batch("ALTER TABLE conversations DROP COLUMN archived_at")?;
+                }
+                if column_exists(conn, "conversations", "title_generation_attempted")? {
+                    conn.execute_batch(
+                        "ALTER TABLE conversations DROP COLUMN title_generation_attempted",
+                    )?;
+                }
+                conn.execute("DELETE FROM v2_schema_migrations WHERE version > 16", [])?;
+                Ok(())
+            })
+            .unwrap();
+
+        migrate(&state).unwrap();
+
+        let columns = state
+            .with_conn(|conn| {
+                Ok((
+                    column_exists(conn, "conversations", "archived_at")?,
+                    column_exists(conn, "conversations", "title_generation_attempted")?,
+                ))
+            })
+            .unwrap();
+        assert!(columns.0, "v17 must add the archive timestamp");
+        assert!(columns.1, "v17 must add the title-attempt flag");
+        let migrated = state
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT title, archived_at, title_generation_attempted
+                     FROM conversations WHERE id = ?1",
+                    [conversation.id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .map_err(crate::error::AppError::from)
+            })
+            .unwrap();
+        assert_eq!(migrated, ("旧会话标题".to_string(), None, 1));
+        assert_eq!(
+            state
+                .list_messages(project.id, Some(conversation.id))
+                .unwrap()[0]
+                .content,
+            "旧消息"
+        );
+        assert!(state
+            .list_workflow_runs(project.id)
+            .unwrap()
+            .iter()
+            .any(|item| item.id == run.id && item.conversation_id == Some(conversation.id)));
+    }
+
     /// v14：老库里没有会话概念，迁移后要自动归入该书的「主会话」，
     /// 否则升级后用户会发现历史对话全部消失。
     #[test]
@@ -2061,7 +2469,9 @@ mod tests {
         let conversations = state.list_conversations(project.id).unwrap();
         assert_eq!(conversations.len(), 1);
         assert_eq!(conversations[0].title, "主会话");
-        let messages = state.list_messages(project.id, Some(conversations[0].id)).unwrap();
+        let messages = state
+            .list_messages(project.id, Some(conversations[0].id))
+            .unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].content, "老消息");
     }
@@ -2312,10 +2722,7 @@ mod tests {
             .apply_action_proposal(project.id, proposal.id, "确认")
             .is_err());
         assert_eq!(
-            state
-                .get_canon_entry(project.id, card.id)
-                .unwrap()
-                .content,
+            state.get_canon_entry(project.id, card.id).unwrap().content,
             "人工内容"
         );
         assert_eq!(
@@ -2455,6 +2862,133 @@ mod tests {
         let events = state.list_run_events(run.id, 0).unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(events[1].kind, "tool_completed");
+    }
+
+    #[test]
+    fn run_finalization_and_cancellation_are_atomic_and_idempotent() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let state = AppState::from_path(file.path().to_path_buf()).unwrap();
+        let project = state
+            .create_project(NewProject {
+                title: "运行收口竞态".to_string(),
+                genre: "测试".to_string(),
+                target_words: 10_000,
+                premise: "测试取消与终态竞争".to_string(),
+            })
+            .unwrap();
+
+        let cancelled = state
+            .insert_workflow_run(project.id, None, "setting", "input", "", "running", None, 0)
+            .unwrap();
+        assert_eq!(
+            state
+                .request_workflow_run_cancellation(cancelled.id, "用户请求取消")
+                .unwrap()
+                .status,
+            "cancellation_requested"
+        );
+        assert_eq!(
+            state
+                .finish_workflow_run(
+                    cancelled.id,
+                    "已生成候选稿",
+                    "success",
+                    None,
+                    10,
+                    Some("提案整理失败"),
+                )
+                .unwrap()
+                .status,
+            "cancelled"
+        );
+        state
+            .finish_workflow_run(cancelled.id, "已生成候选稿", "success", None, 10, None)
+            .unwrap();
+        state
+            .request_workflow_run_cancellation(cancelled.id, "用户请求取消")
+            .unwrap();
+        let cancelled_events = state.list_run_events(cancelled.id, 0).unwrap();
+        assert_eq!(
+            cancelled_events
+                .iter()
+                .filter(|event| event.kind == "cancelled")
+                .count(),
+            1
+        );
+        assert_eq!(
+            cancelled_events
+                .iter()
+                .filter(|event| event.kind == "cancellation_requested")
+                .count(),
+            1
+        );
+        assert!(!cancelled_events
+            .iter()
+            .any(|event| matches!(event.kind.as_str(), "completed" | "proposal_warning")));
+
+        let succeeded = state
+            .insert_workflow_run(
+                project.id,
+                None,
+                "setting",
+                "input",
+                "",
+                "streaming",
+                None,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            state
+                .finish_workflow_run(
+                    succeeded.id,
+                    "已完成",
+                    "success",
+                    None,
+                    20,
+                    Some("提案整理失败"),
+                )
+                .unwrap()
+                .status,
+            "success"
+        );
+        assert_eq!(
+            state
+                .request_workflow_run_cancellation(succeeded.id, "迟到的取消")
+                .unwrap()
+                .status,
+            "success"
+        );
+        state
+            .finish_workflow_run(succeeded.id, "已完成", "success", None, 20, None)
+            .unwrap();
+        let succeeded_events = state.list_run_events(succeeded.id, 0).unwrap();
+        assert_eq!(
+            succeeded_events
+                .iter()
+                .filter(|event| event.kind == "completed")
+                .count(),
+            1
+        );
+        assert_eq!(
+            succeeded_events
+                .iter()
+                .filter(|event| event.kind == "proposal_warning")
+                .count(),
+            1
+        );
+        assert_eq!(
+            succeeded_events
+                .iter()
+                .position(|event| event.kind == "proposal_warning"),
+            Some(
+                succeeded_events
+                    .iter()
+                    .position(|event| event.kind == "completed")
+                    .unwrap()
+                    - 1
+            )
+        );
     }
 
     #[test]

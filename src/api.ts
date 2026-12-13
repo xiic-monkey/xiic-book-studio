@@ -7,6 +7,7 @@ import type {
   AdoptionProposal,
   ActionProposal,
   ActiveAgentRun,
+  AgentMode,
   Approval,
   AiSpanRevisionInput,
   AgentStepResult,
@@ -238,15 +239,31 @@ export const api = {
   startOrchestratorTurn: (input: {
     project_id: number;
     chapter_id?: number | null;
+    chapter_id_locked?: boolean;
     message: string;
     stage?: string | null;
     source_artifact_id?: number | null;
     story_architect_mode?: string | null;
     reference_selection?: ReferenceSelection | null;
     conversation_id?: number | null;
+    mode?: AgentMode | null;
   }) => invokeCommand<OrchestratorTurnResponse>(V2_COMMANDS.startOrchestratorTurn, { input }),
+  generateConversationTitle: (projectId: number, conversationId: number, mode: AgentMode) =>
+    invokeCommand<Conversation>(V2_COMMANDS.generateConversationTitle, {
+      projectId,
+      conversationId,
+      mode,
+    }),
   listConversations: (projectId: number) =>
     invokeCommand<Conversation[]>(V2_COMMANDS.listConversations, { projectId }),
+  listArchivedConversations: (projectId: number) =>
+    invokeCommand<Conversation[]>(V2_COMMANDS.listArchivedConversations, { projectId }),
+  archiveConversation: (projectId: number, conversationId: number) =>
+    invokeCommand<Conversation>(V2_COMMANDS.archiveConversation, { projectId, conversationId }),
+  restoreConversation: (projectId: number, conversationId: number) =>
+    invokeCommand<Conversation>(V2_COMMANDS.restoreConversation, { projectId, conversationId }),
+  listActiveConversationRunIds: (projectId: number, conversationId: number) =>
+    invokeCommand<number[]>(V2_COMMANDS.listActiveConversationRunIds, { projectId, conversationId }),
   createConversation: (projectId: number, title?: string | null) =>
     invokeCommand<Conversation>(V2_COMMANDS.createConversation, { projectId, title: title ?? null }),
   renameConversation: (projectId: number, conversationId: number, title: string) =>
@@ -308,6 +325,8 @@ export const api = {
   }) => invokeCommand<ArtifactSummary[]>(V2_COMMANDS.listArtifactSummaries, { filters }),
   listIndexJobs: (projectId: number) =>
     invokeCommand<V2DerivedIndexJob[]>(V2_COMMANDS.listIndexJobs, { projectId }),
+  generateStoryChronology: (projectId: number) =>
+    invokeCommand<V2DerivedIndexJob[]>(V2_COMMANDS.generateStoryChronology, { projectId }),
   listActionProposals: (input: { project_id: number; status?: string | null }) =>
     invokeCommand<ActionProposal[]>(V2_COMMANDS.listActionProposals, { input }),
   applyActionProposal: (input: { project_id: number; proposal_id: number; note?: string }) =>

@@ -308,6 +308,10 @@ pub struct Conversation {
     pub title: String,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub archived_at: Option<String>,
+    #[serde(default)]
+    pub title_generation_attempted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -942,6 +946,47 @@ pub struct ProjectWorkspace {
     pub canonical_fingerprint: String,
     pub settings: AiSettings,
     pub chapter_memories: Vec<ChapterMemoryView>,
+    pub story_chronology: StoryChronology,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum StoryChronologyStatus {
+    #[default]
+    NotGenerated,
+    Pending,
+    Running,
+    Ready,
+    Failed,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+pub struct StoryChronology {
+    pub status: StoryChronologyStatus,
+    pub approved_chapters: usize,
+    pub indexed_chapters: usize,
+    pub error: Option<String>,
+    pub sections: Vec<StoryChronologySection>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct StoryChronologySection {
+    pub ordered: bool,
+    #[serde(default = "legacy_chronology_order_is_partial")]
+    pub order_is_partial: bool,
+    pub entries: Vec<StoryChronologyEntry>,
+}
+
+fn legacy_chronology_order_is_partial() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct StoryChronologyEntry {
+    pub record_key: String,
+    pub label: Option<String>,
+    pub before: Vec<String>,
+    pub evidence: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -1304,6 +1349,15 @@ pub struct OrchestratorTurnRequest {
     /// 消息归属的会话；为空时落到该书的默认会话。
     #[serde(default)]
     pub conversation_id: Option<i64>,
+    /// Stage buttons lock execution to the currently selected chapter. Free chat
+    /// keeps the selected chapter as ambient context and may target another
+    /// chapter explicitly.
+    #[serde(default)]
+    pub chapter_id_locked: bool,
+    /// 运行模式：`squad` 由主 Agent 委托专业子 Agent；`solo` 由单智能体一个人完成。
+    /// 为空时按小队模式处理。
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -1343,6 +1397,9 @@ pub struct RunEvent {
     pub created_at: String,
     #[serde(default)]
     pub parent_run_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub conversation_id: Option<i64>,
     #[serde(default)]
     pub agent_key: Option<String>,
     #[serde(default)]

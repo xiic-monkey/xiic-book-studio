@@ -7,26 +7,25 @@ use crate::{
         ActionProposal, ActiveAgentRun, AdoptionBatchResult, AdoptionProposal, Agent,
         AgentRunRequest, AgentRunSummary, AgentStepResult, AgentToolDefinition, AiProvider,
         AiSettings, AiSpanRevisionRequest, Approval, Artifact, ArtifactFilters, ArtifactSummary,
-        Chapter, ChapterGateReport, ChapterGateRequest, ChapterPlan, ChapterSplitPlan,
+        CanonEntry, Chapter, ChapterGateReport, ChapterGateRequest, ChapterPlan, ChapterSplitPlan,
         ChapterSplitPlanRequest, ChapterUpdate, ClearChapterHistoryRequest,
         ConfirmCurrentPlanRequest, ConfirmStoryBibleRequest, ConfirmStoryBibleReviewRequest,
         ContinuityReport, ContinuityReviewRequest, Conversation, CreateChapterFromPlanRequest,
         CurrentPlanConfirmationResult, DecideActionProposalRequest, DecideAdoptionProposalsRequest,
-        DeleteArtifactRequest, DeleteChapterPlanRequest, DeleteCanonEntryRequest,
-        DerivedIndexJob, Foreshadowing, HistoryCleanupResult, ImportReferenceTextRequest,
-        CanonEntry, LedgerContinuityCheckRequest, LedgerContinuityReport,
-        ListActionProposalsRequest, ListAdoptionProposalsRequest, ListModelsInput, NewChapter,
-        NewProject, OrchestratorTurnRequest, OrchestratorTurnResponse,
-        PrepareArtifactAdoptionsRequest, PreparedContext, Project, ProjectDetail, ProjectUpdate,
-        ProjectWorkspace, ProposalApplyResult, ProviderCapabilities, QualityReport,
-        RebuildStoryIndexRequest, RebuildStorySearchIndexRequest, ReferenceMaterial,
-        RetryIndexJobsRequest, RevisionRequest, RunEvent, RunStoryArchitectRequest,
-        SaveAgentSettings, SaveAiProvider, SaveAiSettings, SaveChapterPlan, SaveForeshadowing,
-        SaveCanonEntry, SaveWritingSkill, SpanReplacementRequest, StoryBible, StoryBibleReview,
-        StoryBibleReviewRequest, StoryContextRerankRequest, StoryContextRerankResult,
-        StoryContextSearchInput, StoryContextSnippet, StoryFactSearchResult, StoryIndexSummary,
-        TestAiConnectionInput, UpdateAdoptionProposalRequest, UpdateReferenceMaterialRequest,
-        WritingSkill,
+        DeleteArtifactRequest, DeleteCanonEntryRequest, DeleteChapterPlanRequest, DerivedIndexJob,
+        Foreshadowing, HistoryCleanupResult, ImportReferenceTextRequest,
+        LedgerContinuityCheckRequest, LedgerContinuityReport, ListActionProposalsRequest,
+        ListAdoptionProposalsRequest, ListModelsInput, NewChapter, NewProject,
+        OrchestratorTurnRequest, OrchestratorTurnResponse, PrepareArtifactAdoptionsRequest,
+        PreparedContext, Project, ProjectDetail, ProjectUpdate, ProjectWorkspace,
+        ProposalApplyResult, ProviderCapabilities, QualityReport, RebuildStoryIndexRequest,
+        RebuildStorySearchIndexRequest, ReferenceMaterial, RetryIndexJobsRequest, RevisionRequest,
+        RunEvent, RunStoryArchitectRequest, SaveAgentSettings, SaveAiProvider, SaveAiSettings,
+        SaveCanonEntry, SaveChapterPlan, SaveForeshadowing, SaveWritingSkill,
+        SpanReplacementRequest, StoryBible, StoryBibleReview, StoryBibleReviewRequest,
+        StoryContextRerankRequest, StoryContextRerankResult, StoryContextSearchInput,
+        StoryContextSnippet, StoryFactSearchResult, StoryIndexSummary, TestAiConnectionInput,
+        UpdateAdoptionProposalRequest, UpdateReferenceMaterialRequest, WritingSkill,
     },
 };
 
@@ -522,6 +521,18 @@ pub async fn start_orchestrator_turn(
     gateway.start_orchestrator_turn(input).await
 }
 
+#[tauri::command]
+pub async fn generate_conversation_title(
+    gateway: State<'_, ApplicationGateway>,
+    project_id: i64,
+    conversation_id: i64,
+    mode: String,
+) -> AppResult<Conversation> {
+    gateway
+        .generate_conversation_title(project_id, conversation_id, mode)
+        .await
+}
+
 // ---------- 会话（多会话并行） ----------
 
 #[tauri::command]
@@ -530,6 +541,41 @@ pub fn list_conversations(
     project_id: i64,
 ) -> AppResult<Vec<Conversation>> {
     gateway.list_conversations(project_id)
+}
+
+#[tauri::command]
+pub fn list_archived_conversations(
+    gateway: State<'_, ApplicationGateway>,
+    project_id: i64,
+) -> AppResult<Vec<Conversation>> {
+    gateway.list_archived_conversations(project_id)
+}
+
+#[tauri::command]
+pub fn archive_conversation(
+    gateway: State<'_, ApplicationGateway>,
+    project_id: i64,
+    conversation_id: i64,
+) -> AppResult<Conversation> {
+    gateway.archive_conversation(project_id, conversation_id)
+}
+
+#[tauri::command]
+pub fn restore_conversation(
+    gateway: State<'_, ApplicationGateway>,
+    project_id: i64,
+    conversation_id: i64,
+) -> AppResult<Conversation> {
+    gateway.restore_conversation(project_id, conversation_id)
+}
+
+#[tauri::command]
+pub fn list_active_conversation_run_ids(
+    gateway: State<'_, ApplicationGateway>,
+    project_id: i64,
+    conversation_id: i64,
+) -> AppResult<Vec<i64>> {
+    gateway.list_active_conversation_run_ids(project_id, conversation_id)
 }
 
 #[tauri::command]
@@ -640,6 +686,14 @@ pub fn list_index_jobs(
     project_id: i64,
 ) -> AppResult<Vec<DerivedIndexJob>> {
     gateway.list_index_jobs(project_id)
+}
+
+#[tauri::command]
+pub fn generate_story_chronology(
+    gateway: State<'_, ApplicationGateway>,
+    project_id: i64,
+) -> AppResult<Vec<DerivedIndexJob>> {
+    gateway.generate_story_chronology(project_id)
 }
 
 #[tauri::command]

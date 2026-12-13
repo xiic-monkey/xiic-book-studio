@@ -6,6 +6,8 @@ import type {
   ChapterMemoryEntry,
   ChapterMemoryView,
   ProjectWorkspace,
+  StoryChronology,
+  StoryChronologyEntry,
   StoryEntity,
   StoryEvent,
   StoryEventParticipant,
@@ -28,6 +30,7 @@ export type EntityTimelineEntry =
 
 const continuityViews = ["chapter-memory", "events", "character-timeline", "items"] as const;
 export type ContinuityLibraryFocus = (typeof continuityViews)[number];
+export type TimelineView = "chapter" | "story";
 type EntityFocus = Exclude<ContinuityLibraryFocus, "events" | "chapter-memory">;
 
 type ContinuityLibraryPanelProps = {
@@ -40,6 +43,10 @@ type ContinuityLibraryPanelProps = {
   selectedEntity: StoryEntity | null;
   currentFacts: StoryFact[];
   timeline: EntityTimelineEntry[];
+  timelineView?: TimelineView;
+  chronology?: StoryChronology;
+  onSelectTimelineView?: (view: TimelineView) => void;
+  onGenerateChronology?: () => void;
   onRebuild: () => void;
   onSelectFocus: (focus: ContinuityLibraryFocus) => void;
   onSelectEntity: (entityId: number) => void;
@@ -141,6 +148,10 @@ export function ContinuityLibraryPanel({
   selectedEntity,
   currentFacts,
   timeline,
+  timelineView = "chapter",
+  chronology,
+  onSelectTimelineView,
+  onGenerateChronology,
   onRebuild,
   onSelectFocus,
   onSelectEntity,
@@ -158,17 +169,53 @@ export function ContinuityLibraryPanel({
   const showingEvents = focus === "events";
   const showingMemories = focus === "chapter-memory";
   const entityFocused = focus === "character-timeline" || focus === "items";
+  const supportsStoryTime = showingEvents || focus === "character-timeline";
+  const showingStoryTime = supportsStoryTime && timelineView === "story";
   const memories = useMemo(
     () => [...(detail?.chapter_memories ?? [])].sort((left, right) => left.chapter_no - right.chapter_no),
     [detail?.chapter_memories],
   );
   const count = showingEvents ? events.length : showingMemories ? memories.length : timeline.length;
+  const visibleEntries: EntityTimelineEntry[] = showingEvents
+    ? events.map((event) => ({ type: "event", id: event.id, chapterId: event.narrative_chapter_id ?? null, event }))
+    : timeline;
+  const chronologyStatus = chronology?.status ?? "not_generated";
+  const chronologyBusy = chronologyStatus === "pending" || chronologyStatus === "running";
+  const entriesByKey = new Map(visibleEntries.map((entry) => [`${entry.type}:${entry.id}`, entry]));
+  const recordTitles = new Map(visibleEntries.map((entry) => [
+    `${entry.type}:${entry.id}`, entry.type === "event" ? entry.event.title : entry.fact.value,
+  ]));
+  const storyGroups: Array<{ id: string; heading: string; ordered: boolean; entries: Array<[EntityTimelineEntry, StoryChronologyEntry | undefined]> }> = [];
+  const unknownDetails = new Map<string, StoryChronologyEntry>();
+  if (showingStoryTime) {
+    for (const section of chronology?.sections ?? []) {
+      if (!section.ordered) {
+        for (const entry of section.entries) unknownDetails.set(entry.record_key, entry);
+        continue;
+      }
+      const entries: Array<[EntityTimelineEntry, StoryChronologyEntry]> = [];
+      for (const entry of section.entries) {
+        const record = entriesByKey.get(entry.record_key);
+        if (!record) continue;
+        entries.push([record, entry]);
+        entriesByKey.delete(entry.record_key);
+      }
+      if (entries.length > 0) {
+        const partialLabel = section.order_is_partial && entries.length > 1 ? " · 部分记录先后未定" : "";
+        storyGroups.push({ id: `ordered-${storyGroups.length}`, heading: `可确认的局部先后${partialLabel}`, ordered: true, entries });
+      }
+    }
+    if (entriesByKey.size > 0) {
+      storyGroups.push({ id: "unknown", heading: "时间未定", ordered: false, entries: [...entriesByKey].map(([key, entry]) => [entry, unknownDetails.get(key)]) });
+    }
+  }
   const indexJobs = detail?.index_jobs ?? [];
   const pendingJobs = indexJobs.filter((job) => job.status === "pending");
   const runningJobs = indexJobs.filter((job) => job.status === "running");
   const failedJobs = indexJobs.filter((job) => job.status === "failed");
   const jobTypeLabel = (jobType: string) => {
     if (jobType === "story_chapter") return "资料";
+    if (jobType === "story_chronology") return "故事时间";
     if (jobType === "search_chapter") return "章节检索";
     if (jobType === "search_project") return "整书检索";
     return jobType;
@@ -218,6 +265,49 @@ export function ContinuityLibraryPanel({
     </span>
   ) : null;
 
+  function renderTimelineEntry(entry: EntityTimelineEntry, time?: StoryChronologyEntry) {
+    const event = entry.type === "event" ? entry.event : null;
+    const participants = showingEvents && event ? participantsByEvent.get(event.id) ?? [] : [];
+    const label = showingStoryTime ? time?.label : showingEvents ? event?.story_time : null;
+    const before = time?.before.flatMap((key) => {
+      const title = recordTitles.get(key);
+      return title ? [title] : [];
+    });
+    const quote = entry.type === "event" ? entry.event.source_quote : entry.fact.source_quote;
+    return (
+      <MemoryCard
+        key={`${entry.type}-${entry.id}`}
+        title={entry.type === "event" ? entry.event.title : entry.fact.dimension}
+        copy={entry.type === "event" ? entry.event.summary : entry.fact.value}
+        quote={quote}
+        chapter={chaptersById.get(entry.chapterId ?? 0)}
+        onOpenChapter={onOpenChapter}
+      >
+        {label && <small className="memory-story-time">{label}</small>}
+        {showingStoryTime && Boolean(before?.length) && <small className="memory-story-time">早于：{before?.join("、")}</small>}
+        {showingStoryTime && time?.evidence && !quote?.includes(time.evidence) && (
+          <blockquote aria-label="时间依据">{time.evidence}</blockquote>
+        )}
+        {participants.length > 0 && (
+          <div className="timeline-participants">
+            {participants.map((participant) => {
+              const kind = entityKinds.get(participant.entity_id);
+              const target = kind === "character" ? "character-timeline"
+                : kind === "item" || kind === "resource" ? "items" : null;
+              const key = `${participant.entity_id}-${participant.role}`;
+              const participantLabel = <>{participant.entity_name}<span>{participant.role}</span></>;
+              return target ? (
+                <button type="button" key={key} onClick={() => onOpenEntity(target, participant.entity_id)}>{participantLabel}</button>
+              ) : (
+                <span className="memory-participant" key={key}>{participantLabel}</span>
+              );
+            })}
+          </div>
+        )}
+      </MemoryCard>
+    );
+  }
+
   return (
     <section className="library-workspace continuity-workspace" aria-labelledby="chapter-memory-title">
       <header className="library-header continuity-header">
@@ -255,6 +345,12 @@ export function ContinuityLibraryPanel({
         <div className="memory-content" key={focus}>
           <div className="memory-section-heading">
             <h3>{viewMeta.title}</h3>
+            {supportsStoryTime && (
+              <div className="surface-switch memory-timeline-switch" role="group" aria-label="时间线视图">
+                <button type="button" className={timelineView === "chapter" ? "active" : ""} aria-pressed={timelineView === "chapter"} onClick={() => onSelectTimelineView?.("chapter")}>章节顺序</button>
+                <button type="button" className={timelineView === "story" ? "active" : ""} aria-pressed={timelineView === "story"} onClick={() => onSelectTimelineView?.("story")}>世界观时间</button>
+              </div>
+            )}
             {entityFocused && entities.length > 0 && (
               <Select
                 className="memory-entity-select"
@@ -269,7 +365,25 @@ export function ContinuityLibraryPanel({
             )}
             <small>{showingMemories ? `${count} 章记忆` : `${count} 条记录`}</small>
           </div>
-          {entityFocused && currentFacts.length > 0 && (
+          {showingStoryTime && (
+            <div className="memory-chronology-status">
+              <span role="status">
+                {chronologyBusy ? "故事时间生成中" : chronologyStatus === "failed" ? "故事时间生成失败" : chronologyStatus === "ready"
+                  ? `故事时间 · ${chronology?.indexed_chapters ?? 0}/${chronology?.approved_chapters ?? 0} 章`
+                  : "尚未生成故事时间线"}
+              </span>
+              {chronology?.error && chronologyStatus === "failed" && <span className="library-status-chip-error">{chronology.error}</span>}
+              {storyGroups.some((group) => group.ordered) && (
+                <span>组内表示已确认的先后；不同组之间不代表先后。</span>
+              )}
+              {!chronologyBusy && (chronologyStatus !== "ready" || (chronology && chronology.indexed_chapters < chronology.approved_chapters)) && (
+                <button type="button" onClick={onGenerateChronology} disabled={!detail || busy || (chronology?.approved_chapters ?? 0) === 0}>
+                  {chronologyStatus === "not_generated" ? "生成故事时间线" : "重试故事时间线"}
+                </button>
+              )}
+            </div>
+          )}
+          {entityFocused && !showingStoryTime && currentFacts.length > 0 && (
             <dl className="entity-current-state" aria-label="当前状态">
               {currentFacts.map((fact) => (
                 <div key={fact.dimension}>
@@ -321,49 +435,19 @@ export function ContinuityLibraryPanel({
                 );
               })}
             </div>
-          ) : (
-            <div className="memory-card-grid">
-              {showingEvents ? events.map((event) => {
-                const participants = participantsByEvent.get(event.id) ?? [];
-                return (
-                  <MemoryCard
-                    key={event.id}
-                    title={event.title}
-                    copy={event.summary}
-                    quote={event.source_quote}
-                    chapter={chaptersById.get(event.narrative_chapter_id ?? 0)}
-                    onOpenChapter={onOpenChapter}
-                  >
-                    {event.story_time && <small className="memory-story-time">{event.story_time}</small>}
-                    {participants.length > 0 && (
-                      <div className="timeline-participants">
-                        {participants.map((participant) => {
-                          const kind = entityKinds.get(participant.entity_id);
-                          const target = kind === "character" ? "character-timeline"
-                            : kind === "item" || kind === "resource" ? "items" : null;
-                          const key = `${participant.entity_id}-${participant.role}`;
-                          const label = <>{participant.entity_name}<span>{participant.role}</span></>;
-                          return target ? (
-                            <button type="button" key={key} onClick={() => onOpenEntity(target, participant.entity_id)}>{label}</button>
-                          ) : (
-                            <span className="memory-participant" key={key}>{label}</span>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </MemoryCard>
-                );
-              }) : timeline.map((entry) => (
-                <MemoryCard
-                  key={`${entry.type}-${entry.id}`}
-                  title={entry.type === "event" ? entry.event.title : entry.fact.dimension}
-                  copy={entry.type === "event" ? entry.event.summary : entry.fact.value}
-                  quote={entry.type === "event" ? entry.event.source_quote : entry.fact.source_quote}
-                  chapter={chaptersById.get(entry.chapterId ?? 0)}
-                  onOpenChapter={onOpenChapter}
-                />
+          ) : showingStoryTime ? (
+            <div className="memory-story-sections">
+              {storyGroups.map((group) => (
+                <section key={group.id} className="memory-story-section" aria-label={group.heading}>
+                  <h4>{group.heading}</h4>
+                  <div className="memory-card-grid">
+                    {group.entries.map(([entry, time]) => renderTimelineEntry(entry, time))}
+                  </div>
+                </section>
               ))}
             </div>
+          ) : (
+            <div className="memory-card-grid">{visibleEntries.map((entry) => renderTimelineEntry(entry))}</div>
           )}
         </div>
       </section>

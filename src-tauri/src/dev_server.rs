@@ -24,12 +24,12 @@ use crate::{
         ClearChapterHistoryRequest, ConfirmCurrentPlanRequest, ConfirmStoryBibleRequest,
         ConfirmStoryBibleReviewRequest, ContinuityReviewRequest, CreateChapterFromPlanRequest,
         DecideActionProposalRequest, DecideAdoptionProposalsRequest, DeleteArtifactRequest,
-        DeleteChapterPlanRequest, DeleteCanonEntryRequest, ImportReferenceTextRequest,
+        DeleteCanonEntryRequest, DeleteChapterPlanRequest, ImportReferenceTextRequest,
         LedgerContinuityCheckRequest, ListActionProposalsRequest, ListAdoptionProposalsRequest,
         ListModelsInput, OrchestratorTurnRequest, PrepareArtifactAdoptionsRequest,
         RebuildStoryIndexRequest, RebuildStorySearchIndexRequest, RetryIndexJobsRequest,
         RevisionRequest, RunStoryArchitectRequest, SaveAgentSettings, SaveAiProvider,
-        SaveAiSettings, SaveChapterPlan, SaveForeshadowing, SaveCanonEntry, SaveWritingSkill,
+        SaveAiSettings, SaveCanonEntry, SaveChapterPlan, SaveForeshadowing, SaveWritingSkill,
         SpanReplacementRequest, StoryBibleReviewRequest, StoryContextRerankRequest,
         StoryContextSearchInput, TestAiConnectionInput, UpdateAdoptionProposalRequest,
         UpdateReferenceMaterialRequest,
@@ -466,9 +466,48 @@ async fn dispatch_command(
                 gateway.start_orchestrator_turn(input).await?,
             )?)
         }
+        "generate_conversation_title" => {
+            let project_id = read_i64(&payload, &["project_id", "projectId"])?;
+            let conversation_id = read_i64(&payload, &["conversation_id", "conversationId"])?;
+            let mode = read_string(&payload, &["mode"])?;
+            Ok(serde_json::to_value(
+                gateway
+                    .generate_conversation_title(project_id, conversation_id, mode)
+                    .await?,
+            )?)
+        }
         "list_conversations" => {
             let project_id = read_i64(&payload, &["project_id", "projectId"])?;
-            Ok(serde_json::to_value(gateway.list_conversations(project_id)?)?)
+            Ok(serde_json::to_value(
+                gateway.list_conversations(project_id)?,
+            )?)
+        }
+        "list_archived_conversations" => {
+            let project_id = read_i64(&payload, &["project_id", "projectId"])?;
+            Ok(serde_json::to_value(
+                gateway.list_archived_conversations(project_id)?,
+            )?)
+        }
+        "archive_conversation" => {
+            let project_id = read_i64(&payload, &["project_id", "projectId"])?;
+            let conversation_id = read_i64(&payload, &["conversation_id", "conversationId"])?;
+            Ok(serde_json::to_value(
+                gateway.archive_conversation(project_id, conversation_id)?,
+            )?)
+        }
+        "restore_conversation" => {
+            let project_id = read_i64(&payload, &["project_id", "projectId"])?;
+            let conversation_id = read_i64(&payload, &["conversation_id", "conversationId"])?;
+            Ok(serde_json::to_value(
+                gateway.restore_conversation(project_id, conversation_id)?,
+            )?)
+        }
+        "list_active_conversation_run_ids" => {
+            let project_id = read_i64(&payload, &["project_id", "projectId"])?;
+            let conversation_id = read_i64(&payload, &["conversation_id", "conversationId"])?;
+            Ok(serde_json::to_value(
+                gateway.list_active_conversation_run_ids(project_id, conversation_id)?,
+            )?)
         }
         "create_conversation" => {
             let project_id = read_i64(&payload, &["project_id", "projectId"])?;
@@ -481,9 +520,11 @@ async fn dispatch_command(
             let project_id = read_i64(&payload, &["project_id", "projectId"])?;
             let conversation_id = read_i64(&payload, &["conversation_id", "conversationId"])?;
             let title = read_string(&payload, &["title"])?;
-            Ok(serde_json::to_value(
-                gateway.rename_conversation(project_id, conversation_id, title)?,
-            )?)
+            Ok(serde_json::to_value(gateway.rename_conversation(
+                project_id,
+                conversation_id,
+                title,
+            )?)?)
         }
         "delete_conversation" => {
             let project_id = read_i64(&payload, &["project_id", "projectId"])?;
@@ -550,6 +591,12 @@ async fn dispatch_command(
         "list_index_jobs" => {
             let project_id = read_i64(&payload, &["projectId", "project_id"])?;
             Ok(serde_json::to_value(gateway.list_index_jobs(project_id)?)?)
+        }
+        "generate_story_chronology" => {
+            let project_id = read_i64(&payload, &["projectId", "project_id"])?;
+            Ok(serde_json::to_value(
+                gateway.generate_story_chronology(project_id)?,
+            )?)
         }
         "get_provider_capabilities" => {
             let provider_base_url = payload

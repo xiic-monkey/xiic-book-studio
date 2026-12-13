@@ -5,11 +5,11 @@ use crate::{
     index_jobs,
     models::{
         ActionProposal, ActiveAgentRun, Agent, AgentRunRequest, AgentRunSummary, Artifact,
-        ArtifactFilters, ArtifactSummary, ConfirmCurrentPlanRequest, CurrentPlanConfirmationResult,
-        Conversation, DecideActionProposalRequest, DerivedIndexJob, ListActionProposalsRequest,
-        OrchestratorTurnRequest, OrchestratorTurnResponse, PreparedContext, ProjectWorkspace,
-        ProposalApplyResult, ProviderCapabilities, RevisionRequest, RunEvent,
-        RunStoryArchitectRequest,
+        ArtifactFilters, ArtifactSummary, ConfirmCurrentPlanRequest, Conversation,
+        CurrentPlanConfirmationResult, DecideActionProposalRequest, DerivedIndexJob,
+        ListActionProposalsRequest, OrchestratorTurnRequest, OrchestratorTurnResponse,
+        PreparedContext, ProjectWorkspace, ProposalApplyResult, ProviderCapabilities,
+        RevisionRequest, RunEvent, RunStoryArchitectRequest,
     },
     story_architecture,
 };
@@ -49,10 +49,54 @@ impl ApplicationGateway {
         agent_run_service::start_orchestrator_turn(&self.state, input).await
     }
 
+    pub async fn generate_conversation_title(
+        &self,
+        project_id: i64,
+        conversation_id: i64,
+        mode: String,
+    ) -> AppResult<Conversation> {
+        agent_run_service::generate_conversation_title(
+            &self.state,
+            project_id,
+            conversation_id,
+            &mode,
+        )
+        .await
+    }
+
     // ---------- 会话（多会话并行） ----------
 
     pub fn list_conversations(&self, project_id: i64) -> AppResult<Vec<Conversation>> {
         self.state.list_conversations(project_id)
+    }
+
+    pub fn list_archived_conversations(&self, project_id: i64) -> AppResult<Vec<Conversation>> {
+        self.state.list_archived_conversations(project_id)
+    }
+
+    pub fn archive_conversation(
+        &self,
+        project_id: i64,
+        conversation_id: i64,
+    ) -> AppResult<Conversation> {
+        self.state.archive_conversation(project_id, conversation_id)
+    }
+
+    pub fn restore_conversation(
+        &self,
+        project_id: i64,
+        conversation_id: i64,
+    ) -> AppResult<Conversation> {
+        self.state.restore_conversation(project_id, conversation_id)
+    }
+
+    pub fn list_active_conversation_run_ids(
+        &self,
+        project_id: i64,
+        conversation_id: i64,
+    ) -> AppResult<Vec<i64>> {
+        self.state
+            .list_active_conversation_run_ids(project_id, conversation_id)
     }
 
     pub fn create_conversation(
@@ -60,7 +104,8 @@ impl ApplicationGateway {
         project_id: i64,
         title: Option<String>,
     ) -> AppResult<Conversation> {
-        self.state.create_conversation(project_id, title.as_deref().unwrap_or(""))
+        self.state
+            .create_conversation(project_id, title.as_deref().unwrap_or(""))
     }
 
     pub fn rename_conversation(
@@ -69,14 +114,11 @@ impl ApplicationGateway {
         conversation_id: i64,
         title: String,
     ) -> AppResult<Conversation> {
-        self.state.rename_conversation(project_id, conversation_id, &title)
+        self.state
+            .rename_conversation(project_id, conversation_id, &title)
     }
 
-    pub fn delete_conversation(
-        &self,
-        project_id: i64,
-        conversation_id: i64,
-    ) -> AppResult<()> {
+    pub fn delete_conversation(&self, project_id: i64, conversation_id: i64) -> AppResult<()> {
         self.state.delete_conversation(project_id, conversation_id)
     }
 
@@ -147,6 +189,7 @@ impl ApplicationGateway {
             story_index_sources: self.state.list_story_index_sources(project_id)?,
             story_search_sources: self.state.list_story_search_sources(project_id)?,
             index_jobs: self.state.list_derived_index_jobs(project_id)?,
+            story_chronology: crate::story_chronology::read(&self.state, project_id)?,
             adoption_proposals: self.state.list_adoption_proposals(project_id, None)?,
             story_bible: self.state.get_story_bible(project_id)?,
             story_arcs: self.state.list_story_arcs(project_id)?,
@@ -156,7 +199,10 @@ impl ApplicationGateway {
                 project_id,
             )?,
             settings: self.state.get_ai_settings()?,
-            chapter_memories: crate::chapter_memory::list_current_memories(&self.state, project_id)?,
+            chapter_memories: crate::chapter_memory::list_current_memories(
+                &self.state,
+                project_id,
+            )?,
         })
     }
 
@@ -170,6 +216,10 @@ impl ApplicationGateway {
 
     pub fn list_index_jobs(&self, project_id: i64) -> AppResult<Vec<DerivedIndexJob>> {
         self.state.list_derived_index_jobs(project_id)
+    }
+
+    pub fn generate_story_chronology(&self, project_id: i64) -> AppResult<Vec<DerivedIndexJob>> {
+        crate::story_chronology::request(&self.state, project_id)
     }
 
     pub fn get_provider_capabilities(
