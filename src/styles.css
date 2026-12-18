@@ -7811,3 +7811,48 @@ input:focus, textarea:focus, select:focus {
   color: var(--bg-primary);
   font-size: 11px;
 }
+
+/* ========== 工作台末尾的工具组 ========== */
+
+/* 质量检查、连续性审校、全书检索与仿写参考：对象是产物，因此留在工作台。 */
+.editor-tools {
+  display: grid;
+  margin-top: 18px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.editor-tools > .panel,
+.editor-tools .tools-group > summary {
+  padding-right: 0;
+  padding-left: 0;
+}
+
+.editor-tools .tools-group-content {
+  padding-bottom: 8px;
+}
+
+/* ========== 运行卡：一轮运行折叠成一行摘要 ========== */
+
+.assistant-run-group > summary {
+  list-style: none;
+  cursor: pointer;
+}
+
+.assistant-run-group > summary::-webkit-details-marker {
+  display: none;
+}
+
+/* 收起状态下也要能看到「可以展开」。 */
+.assistant-run-group > summary .assistant-tl-chevron {
+  opacity: 1;
+}
+
+.assistant-run-group-body {
+  display: grid;
+  gap: 6px;
+  margin-top: 6px;
+  margin-left: 7px;
+  padding: 2px 0 4px 14px;
+  border-left: 1px solid var(--border);
+}

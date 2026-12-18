@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { AlertTriangle, ChevronRight, Copy, Pencil, RefreshCcw } from "lucide-react";
+import { AlertTriangle, ChevronRight, Copy, ListChecks, Pencil, RefreshCcw } from "lucide-react";
 import type { ActionProposal, AgentRunSummary, RunEvent, ToolInvocation } from "../../types";
 import {
   AssistantNarrationRow,
@@ -13,6 +13,8 @@ import {
 } from "../agent-runs/ConversationTimelineRows";
 import { proposalTypeLabel, toolLabel } from "../agent-runs/toolLabels";
 import type { AssistantFeedItem, AssistantRetryContext, AssistantToolItem } from "./timeline";
+import type { AssistantFeedBlock } from "./runGroups";
+import { groupRunProcessItems } from "./runGroups";
 import {
   childRunState,
   childRunStatusLabel,
@@ -120,12 +122,19 @@ function useNowTick(active: boolean) {
   return now;
 }
 
+/** 运行时长：小于 1 秒显示毫秒，否则显示到 0.1 秒。 */
+function formatRunDuration(elapsedMs: number): string {
+  if (elapsedMs < 1000) return `${elapsedMs} ms`;
+  return `${(elapsedMs / 1000).toFixed(1)} s`;
+}
+
 function TimelineRows({ items, isMainRun, ...props }: {
   items: AssistantFeedItem[];
   isMainRun: boolean;
 } & Props & Pick<RunTimelineProps, "lastOutputItemId" | "liveOutputItemId" | "onOpenCandidate" | "candidateLabel"
   | "onRetryRun" | "onCopyMessage" | "onEditMessage">) {
   const [childOverrides, setChildOverrides] = useState<Record<number, boolean>>({});
+  const [groupOverrides, setGroupOverrides] = useState<Record<string, boolean>>({});
   const { summaries, onRequestPayloads } = props;
   // 只要这一层里有运行中的子任务，就启动静默计时。
   const hasRunningChild = items.some(
@@ -133,9 +142,54 @@ function TimelineRows({ items, isMainRun, ...props }: {
       && childRunState(props.childEvents?.[item.runId] ?? [], summaries[item.runId]?.run.status).running,
   );
   const now = useNowTick(hasRunningChild);
+  // 主会话里，同一轮运行的过程条目收成一张运行卡；子会话本身就是单次运行，不再分组。
+  const blocks: AssistantFeedBlock[] = isMainRun
+    ? groupRunProcessItems(items, summaries)
+    : items;
 
-  const renderItem = (item: AssistantFeedItem): ReactNode => {
+  const renderItem = (item: AssistantFeedBlock): ReactNode => {
     switch (item.kind) {
+      case "run_group": {
+        const group = item;
+        // 运行中的卡片默认展开，跑完的默认收起，用户可以随时改。
+        const open = groupOverrides[group.id] ?? group.status === "running";
+        return (
+          <details
+            key={group.id}
+            className="assistant-tl-item assistant-run-group"
+            open={open}
+            onToggle={(event) => setGroupOverrides((current) => ({
+              ...current,
+              [group.id]: event.currentTarget.open,
+            }))}
+          >
+            <summary className={`assistant-tl-row${open ? " is-open" : ""}`}>
+              <span className="assistant-tl-icon"><ListChecks size={14} /></span>
+              <span className="assistant-tl-label assistant-tl-label-fluid">{group.title}</span>
+              <span className="assistant-tl-sep">·</span>
+              <span className={`assistant-tl-status${group.status === "running" ? " is-running" : ""}`}>
+                {group.statusLabel}
+              </span>
+              {group.elapsedMs != null && group.elapsedMs > 0 && (
+                <>
+                  <span className="assistant-tl-sep">·</span>
+                  <span className="assistant-tl-status">{formatRunDuration(group.elapsedMs)}</span>
+                </>
+              )}
+              {group.toolCount > 0 && (
+                <>
+                  <span className="assistant-tl-sep">·</span>
+                  <span className="assistant-tl-status">{group.toolCount} 次工具调用</span>
+                </>
+              )}
+              <ChevronRight size={14} className="assistant-tl-chevron" />
+            </summary>
+            <div className="assistant-run-group-body">
+              {group.items.map((entry) => renderItem(entry))}
+            </div>
+          </details>
+        );
+      }
       case "user":
         return (
           <article className="assistant-message assistant-message-user" key={item.id}>
@@ -313,7 +367,7 @@ function TimelineRows({ items, isMainRun, ...props }: {
     }
   };
 
-  return <>{items.map(renderItem)}</>;
+  return <>{blocks.map(renderItem)}</>;
 }
 
 export function RunTimeline({ items, variant = "main", ...props }: RunTimelineProps) {

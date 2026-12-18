@@ -4925,6 +4925,29 @@ export function BookStudioWorkspace() {
               </div>
             </div>
 
+            {isChapterWorkbench && chapterFlow && (
+              <section className="panel next-action-panel chapter-candidate-panel">
+                <div className="panel-title">
+                  <Sparkles size={14} />
+                  候选稿
+                </div>
+                <div className="chapter-candidate-card">
+                  <div className="chapter-candidate-card-head">
+                    <strong>
+                      {chapterFlow.bodyArtifact
+                        ? `${chapterFlow.bodyArtifact.stage === "revision" ? "修订稿" : "正文"} v${chapterFlow.bodyArtifact.version}`
+                        : "尚无候选稿"}
+                    </strong>
+                    <span>{chapterFlow.label}</span>
+                  </div>
+                  {chapterFlow.reviewArtifact && (
+                    <p>
+                      试读报告：{chapterFlow.reviewIssueCount > 0 ? `发现 ${chapterFlow.reviewIssueCount} 个问题` : "未发现结构化问题"}
+                    </p>
+                  )}
+                </div>
+              </section>
+            )}
             {!isChapterWorkbench && productionStages.some((stage) => stage.id === selectedStage) && <div className="workflow-strip" aria-label="章节创作流程">
               <div className="workflow-steps">
                 {productionStages.map((stage, index) => (
@@ -5035,6 +5058,402 @@ export function BookStudioWorkspace() {
               ) : (
                 <div className="empty-state">暂无产物</div>
               )}
+
+            {/* 检查、检索与参考资料：这些工具的对象是产物而不是对话，因此留在工作台。 */}
+            <section className="editor-tools">
+            <section className="panel next-action-panel">
+              <input
+                ref={referenceFileInputRef}
+                className="visually-hidden"
+                type="file"
+                accept=".txt,text/plain"
+                onChange={importReferenceFile}
+              />
+              <section className={`reference-selection-panel${referenceMaterials.length === 0 ? " empty" : ""}`}>
+                <div className="reference-selection-head">
+                  <div className="reference-selection-title">
+                    <BookOpen size={14} />
+                    <div>
+                      <strong>仿写参考</strong>
+                      <span>{referenceMaterials.length > 0 ? `${selectedReferenceIds.size} / ${referenceMaterials.length} 份启用` : "未导入"}</span>
+                    </div>
+                  </div>
+                  <div className="reference-selection-actions">
+                    {referenceMaterials.length > 0 && (
+                      <label title="本次生成是否使用仿写参考">
+                        <input
+                          type="checkbox"
+                          checked={activeReferenceSelection.enabled}
+                          onChange={(event) => updateActiveReferenceSelection({ enabled: event.target.checked })}
+                        />
+                        启用
+                      </label>
+                    )}
+                    <button
+                      type="button"
+                      className="icon-btn tooltip-button"
+                      onClick={() => referenceFileInputRef.current?.click()}
+                      disabled={!detail || Boolean(busy)}
+                      title="导入 TXT"
+                      aria-label="导入 TXT"
+                    >
+                      <Plus size={14} />
+                    </button>
+                  </div>
+                </div>
+                {referenceMaterials.length > 0 && (
+                  <div className="reference-selection-list">
+                    {referenceMaterials.map((material) => (
+                      <article className="reference-selection-material" key={material.id}>
+                        <label title={material.enabled ? material.file_name : "资料已停用"}>
+                          <input
+                            type="checkbox"
+                            checked={material.enabled && selectedReferenceIds.has(material.id)}
+                            onChange={() => toggleReferenceSource(material.id)}
+                            disabled={!material.enabled || !activeReferenceSelection.enabled}
+                          />
+                          <span>{material.file_name}</span>
+                        </label>
+                        <small>{material.char_count.toLocaleString()} 字</small>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => void removeReferenceMaterial(material)}
+                          title="移除参考"
+                          aria-label={`移除参考 ${material.file_name}`}
+                          disabled={Boolean(busy)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                        <details className="reference-material-options">
+                          <summary>设置</summary>
+                          <div className="reference-tag-list">
+                            {(["style", "structure"] as ReferenceTag[]).map((tag) => (
+                              <label key={tag}>
+                                <input
+                                  type="checkbox"
+                                  checked={material.tags.includes(tag)}
+                                  onChange={(event) => {
+                                    const tags = event.target.checked
+                                      ? [...material.tags, tag]
+                                      : material.tags.filter((item) => item !== tag);
+                                    if (tags.length > 0) void updateReferenceMaterial(material, { tags });
+                                  }}
+                                  disabled={Boolean(busy) || (material.tags.length === 1 && material.tags.includes(tag))}
+                                />
+                                {referenceTagLabel(tag)}
+                              </label>
+                            ))}
+                          </div>
+                        </details>
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </section>
+              <button
+                className="secondary-action"
+                onClick={previewAgentContext}
+                disabled={!detail || Boolean(busy)}
+              >
+                <Eye size={14} /> 预览生成上下文
+              </button>
+              {contextPreview && (
+                <section className="context-preview-panel">
+                  <div className="context-preview-head">
+                    <div>
+                      <strong>{agentCatalog.find((agent) => agent.stage === contextPreview.stage)?.name ?? "当前 Agent"}将使用的上下文</strong>
+                      <span>{contextPreview.total_chars.toLocaleString()} 字符 · 约 {contextPreview.estimated_tokens.toLocaleString()} tokens</span>
+                    </div>
+                    <button className="icon-btn" onClick={() => setContextPreview(null)} title="关闭上下文预览" aria-label="关闭上下文预览">×</button>
+                  </div>
+                  <p className="context-preview-note">预览 · 可能产生费用 · 只读</p>
+                  <details className="context-preview-section">
+                    <summary>Agent 角色规则</summary>
+                    <pre>{contextPreview.system_prompt}</pre>
+                  </details>
+                  {contextPreview.segments.map((segment) => (
+                    <details className="context-preview-section" key={`${segment.label}-${segment.chars}`}>
+                      <summary>
+                        <span>{segment.label}</span>
+                        <small>{segment.chars.toLocaleString()} 字符{segment.truncated ? " · 已截断预览" : ""}</small>
+                      </summary>
+                      <pre>{segment.content}</pre>
+                    </details>
+                  ))}
+                </section>
+              )}
+            </section>
+            <details className="tools-group">
+              <summary>质量与连续性</summary>
+              <div className="tools-group-content">
+
+            <section className="panel">
+              <div className="panel-title">
+                <BarChart3 size={14} />
+                质量检查
+              </div>
+              <button
+                onClick={analyzeChapterGate}
+                disabled={
+                  !detail ||
+                  !selectedChapter ||
+                  !selectedArtifact ||
+                  (selectedArtifact.stage !== "draft" && selectedArtifact.stage !== "revision") ||
+                  Boolean(busy)
+                }
+              >
+                <Check size={14} /> 通过前检查
+              </button>
+              {chapterGateReport?.recommended_action === "split" && (
+                <button
+                  onClick={generateSplitPlan}
+                  disabled={!detail || !selectedChapter || !selectedArtifact || Boolean(busy)}
+                >
+                  <Rows3 size={14} /> 生成重规划方案
+                </button>
+              )}
+              {chapterGateReport && (
+                <div className="quality-report">
+                  <p className="quality-subtle">
+                    检查对象：
+                    {gateArtifact
+                      ? `${gateArtifact.stage === "revision" ? "修订稿" : "草稿"} v${gateArtifact.version} · artifact #${gateArtifact.id}`
+                      : `artifact #${chapterGateReport.artifact_id}`}
+                  </p>
+                  <div className={`quality-score ${chapterGateReport.passed ? "strong" : "weak"}`}>
+                    <strong>{chapterGateReport.blockers.length}</strong>
+                    <span>{chapterGateReport.passed ? "通过" : "阻断"}</span>
+                  </div>
+                  <p className="quality-summary">{chapterGateReport.summary}</p>
+                  <p className="quality-summary">
+                    建议动作：{recommendationLabel(chapterGateReport.recommended_action)} · {chapterGateReport.action_reason}
+                  </p>
+                  <div className="quality-warnings">
+                    {chapterGateReport.blockers.map((blocker, index) => (
+                      <article className="quality-warning" key={`${blocker.kind}-${blocker.title}-${index}`}>
+                        <strong>{blocker.title}</strong>
+                        <p>{blocker.detail}</p>
+                        <span>{blocker.kind} · {blocker.severity} · {blocker.suggestion}</span>
+                      </article>
+                    ))}
+                    {chapterGateReport.blockers.length === 0 && (
+                      <div className="empty-inline">无硬阻断</div>
+                    )}
+                  </div>
+                </div>
+              )}
+              {chapterSplitPlan && (
+                <div className="quality-report">
+                  <div className="quality-score needs_revision">
+                    <strong>重规划</strong>
+                    <span>{chapterSplitPlan.suggested_current_title} {"->"} {chapterSplitPlan.suggested_next_title}</span>
+                  </div>
+                  <p className="quality-summary">{chapterSplitPlan.rationale}</p>
+                  <div className="button-row split-plan-actions">
+                    <button onClick={useSplitPlanForRevision} disabled={Boolean(busy)}>
+                      <RefreshCcw size={14} /> 写入修订要求
+                    </button>
+                    <button onClick={createOrOpenNextChapterFromSplit} disabled={Boolean(busy)}>
+                      <Plus size={14} /> 创建/打开下一章
+                    </button>
+                    <button onClick={applySplitCurrentTitle} disabled={!selectedChapter || Boolean(busy)}>
+                      <Edit3 size={14} /> 应用当前章标题
+                    </button>
+                  </div>
+                  <div className="quality-warnings">
+                    <article className="quality-warning">
+                      <strong>当前章任务</strong>
+                      <p>{chapterSplitPlan.current_chapter_mission}</p>
+                      <span>建议标题：{chapterSplitPlan.suggested_current_title}</span>
+                    </article>
+                    <article className="quality-warning">
+                      <strong>下一章任务</strong>
+                      <p>{chapterSplitPlan.next_chapter_mission}</p>
+                      <span>建议标题：{chapterSplitPlan.suggested_next_title}</span>
+                    </article>
+                  </div>
+                  <div className="split-plan-grid">
+                    <article className="quality-warning">
+                      <strong>当前章主保留</strong>
+                      <ul className="split-plan-list">
+                        {chapterSplitPlan.keep_in_current.map((item, index) => (
+                          <li key={`keep-${index}`}>{item}</li>
+                        ))}
+                      </ul>
+                    </article>
+                    <article className="quality-warning">
+                      <strong>后移到下一章</strong>
+                      <ul className="split-plan-list">
+                        {chapterSplitPlan.move_to_next.map((item, index) => (
+                          <li key={`move-${index}`}>{item}</li>
+                        ))}
+                      </ul>
+                    </article>
+                    <article className="quality-warning">
+                      <strong>当前章收尾节拍</strong>
+                      <ul className="split-plan-list">
+                        {chapterSplitPlan.carryover_closing_beats.map((item, index) => (
+                          <li key={`close-${index}`}>{item}</li>
+                        ))}
+                      </ul>
+                    </article>
+                    <article className="quality-warning">
+                      <strong>下一章开场节拍</strong>
+                      <ul className="split-plan-list">
+                        {chapterSplitPlan.next_chapter_opening_beats.map((item, index) => (
+                          <li key={`open-${index}`}>{item}</li>
+                        ))}
+                      </ul>
+                    </article>
+                  </div>
+                </div>
+              )}
+              {qualityReport && (
+                <div className="quality-report">
+                  <p className="quality-subtle">
+                    检查对象：
+                    {qualityArtifact
+                      ? `${qualityArtifact.stage === "revision" ? "修订稿" : qualityArtifact.stage === "draft" ? "草稿" : qualityArtifact.stage} v${qualityArtifact.version} · artifact #${qualityArtifact.id}`
+                      : `artifact #${qualityReport.artifact_id}`}
+                  </p>
+                  <div className={`quality-score ${qualityReport.verdict}`}>
+                    <strong>{qualityReport.score}</strong>
+                    <span>{qualityVerdictLabel(qualityReport.verdict)}</span>
+                  </div>
+                  <p className="quality-summary">{qualityReport.summary}</p>
+                  <div className="quality-metrics">
+                    {qualityReport.metrics.slice(0, 8).map((metric) => (
+                      <div className="quality-metric" key={metric.label}>
+                        <span>{metric.label}</span>
+                        <strong>{formatMetricValue(metric.value, metric.unit)}</strong>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="quality-warnings">
+                    {qualityReport.warnings.slice(0, 4).map((warning) => (
+                      <article className="quality-warning" key={warning.title}>
+                        <strong>{warning.title}</strong>
+                        <p>{warning.detail}</p>
+                        <span>{warning.suggestion}</span>
+                      </article>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
+
+            <section className="panel">
+              <div className="panel-title">
+                <Rows3 size={14} />
+                连续性审校
+              </div>
+              <button
+                onClick={reviewContinuity}
+                disabled={!detail || detail.chapters.length < 2 || Boolean(busy)}
+              >
+                <Rows3 size={14} /> 审校多章衔接
+              </button>
+              {continuityReport && (
+                <div className="quality-report">
+                  <div className={`quality-score ${continuityReport.verdict}`}>
+                    <strong>{continuityReport.chapter_titles.length}</strong>
+                    <span>{qualityVerdictLabel(continuityReport.verdict)}</span>
+                  </div>
+                  <p className="quality-summary">{continuityReport.summary}</p>
+                  <div className="quality-warnings">
+                    {continuityReport.issues.map((issue, index) => (
+                      <article className="quality-warning" key={`${issue.issue_type}-${index}`}>
+                        <strong>{issue.issue_type}</strong>
+                        <p>{issue.reason}</p>
+                        <span>{issue.chapters.join(" / ")} · {issue.suggestion}</span>
+                      </article>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
+
+            </div>
+            </details>
+
+            <details className="tools-group">
+              <summary>资料检索</summary>
+              <div className="tools-group-content">
+            <section className="panel">
+              <div className="panel-title">
+                <Search size={14} />
+                历史检索
+              </div>
+              <textarea
+                rows={3}
+                value={contextQuery}
+                placeholder="搜索旧人物、物件、线索或事件"
+                onChange={(event) => {
+                  setContextQuery(event.target.value);
+                  setContextRerank(null);
+                }}
+              />
+              <div className="context-search-actions">
+                <button onClick={searchContext} disabled={!detail || !contextQuery.trim() || Boolean(busy)}>
+                  <Search size={14} /> 检索全书资料
+                </button>
+                <button
+                  className="secondary-action"
+                  onClick={rerankContext}
+                  disabled={!detail || contextSnippets.length === 0 || Boolean(busy)}
+                >
+                  <Sparkles size={14} /> AI 筛选
+                </button>
+              </div>
+              {contextSnippets.length > 0 && (
+                <div className="context-result-group">
+                  <div className="context-result-group-head">
+                    <strong>原始召回结果</strong>
+                    <span>{contextSnippets.length} 条</span>
+                  </div>
+                  <div className="context-results">
+                  {contextSnippets.map((snippet, index) => (
+                    <article className="context-snippet" key={`${snippet.source_label}-${snippet.matched_term}-${index}`}>
+                      <div className="context-snippet-head">
+                        <strong>{snippet.source_label}</strong>
+                        <span>{snippet.matched_term}</span>
+                      </div>
+                      <p>{snippet.content}</p>
+                    </article>
+                  ))}
+                  </div>
+                </div>
+              )}
+              {contextRerank && (
+                <div className="context-result-group context-rerank-group">
+                  <div className="context-result-group-head">
+                    <strong>AI 筛选结果</strong>
+                    <span>{contextRerank.status === "fallback" ? "原始候选回退" : `${contextRerank.selected.length} 条`}</span>
+                  </div>
+                  {contextRerank.error && <p className="context-rerank-error">{contextRerank.error}</p>}
+                  {contextRerank.selected.length > 0 ? (
+                    <div className="context-results">
+                      {contextRerank.selected.map((snippet) => (
+                        <article className="context-snippet" key={`reranked-${snippet.candidate_id}`}>
+                          <div className="context-snippet-head">
+                            <strong>{snippet.source_label}</strong>
+                            <span>{snippet.category} · {snippet.matched_term}</span>
+                          </div>
+                          <p>{snippet.content}</p>
+                          <small>{snippet.reason}</small>
+                        </article>
+                      ))}
+                    </div>
+                  ) : <p className="context-rerank-empty">暂无相关候选</p>}
+                </div>
+              )}
+            </section>
+
+
+            </div>
+            </details>
+            </section>
             </article>
 
             {selectedArtifact && compareArtifact && selectedArtifact.id !== compareArtifact.id && (
@@ -5437,129 +5856,7 @@ export function BookStudioWorkspace() {
                 <span>参考资料与质量检查{pendingActionProposalCount > 0 ? ` · ${pendingActionProposalCount} 条待确认` : ""}</span>
               </summary>
               <div className="assistant-advanced-content">
-            <section className="panel next-action-panel">
-              <input
-                ref={referenceFileInputRef}
-                className="visually-hidden"
-                type="file"
-                accept=".txt,text/plain"
-                onChange={importReferenceFile}
-              />
-              <section className={`reference-selection-panel${referenceMaterials.length === 0 ? " empty" : ""}`}>
-                <div className="reference-selection-head">
-                  <div className="reference-selection-title">
-                    <BookOpen size={14} />
-                    <div>
-                      <strong>仿写参考</strong>
-                      <span>{referenceMaterials.length > 0 ? `${selectedReferenceIds.size} / ${referenceMaterials.length} 份启用` : "未导入"}</span>
-                    </div>
-                  </div>
-                  <div className="reference-selection-actions">
-                    {referenceMaterials.length > 0 && (
-                      <label title="本次生成是否使用仿写参考">
-                        <input
-                          type="checkbox"
-                          checked={activeReferenceSelection.enabled}
-                          onChange={(event) => updateActiveReferenceSelection({ enabled: event.target.checked })}
-                        />
-                        启用
-                      </label>
-                    )}
-                    <button
-                      type="button"
-                      className="icon-btn tooltip-button"
-                      onClick={() => referenceFileInputRef.current?.click()}
-                      disabled={!detail || Boolean(busy)}
-                      title="导入 TXT"
-                      aria-label="导入 TXT"
-                    >
-                      <Plus size={14} />
-                    </button>
-                  </div>
-                </div>
-                {referenceMaterials.length > 0 && (
-                  <div className="reference-selection-list">
-                    {referenceMaterials.map((material) => (
-                      <article className="reference-selection-material" key={material.id}>
-                        <label title={material.enabled ? material.file_name : "资料已停用"}>
-                          <input
-                            type="checkbox"
-                            checked={material.enabled && selectedReferenceIds.has(material.id)}
-                            onChange={() => toggleReferenceSource(material.id)}
-                            disabled={!material.enabled || !activeReferenceSelection.enabled}
-                          />
-                          <span>{material.file_name}</span>
-                        </label>
-                        <small>{material.char_count.toLocaleString()} 字</small>
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          onClick={() => void removeReferenceMaterial(material)}
-                          title="移除参考"
-                          aria-label={`移除参考 ${material.file_name}`}
-                          disabled={Boolean(busy)}
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                        <details className="reference-material-options">
-                          <summary>设置</summary>
-                          <div className="reference-tag-list">
-                            {(["style", "structure"] as ReferenceTag[]).map((tag) => (
-                              <label key={tag}>
-                                <input
-                                  type="checkbox"
-                                  checked={material.tags.includes(tag)}
-                                  onChange={(event) => {
-                                    const tags = event.target.checked
-                                      ? [...material.tags, tag]
-                                      : material.tags.filter((item) => item !== tag);
-                                    if (tags.length > 0) void updateReferenceMaterial(material, { tags });
-                                  }}
-                                  disabled={Boolean(busy) || (material.tags.length === 1 && material.tags.includes(tag))}
-                                />
-                                {referenceTagLabel(tag)}
-                              </label>
-                            ))}
-                          </div>
-                        </details>
-                      </article>
-                    ))}
-                  </div>
-                )}
-              </section>
-              <button
-                className="secondary-action"
-                onClick={previewAgentContext}
-                disabled={!detail || Boolean(busy)}
-              >
-                <Eye size={14} /> 预览生成上下文
-              </button>
-              {contextPreview && (
-                <section className="context-preview-panel">
-                  <div className="context-preview-head">
-                    <div>
-                      <strong>{agentCatalog.find((agent) => agent.stage === contextPreview.stage)?.name ?? "当前 Agent"}将使用的上下文</strong>
-                      <span>{contextPreview.total_chars.toLocaleString()} 字符 · 约 {contextPreview.estimated_tokens.toLocaleString()} tokens</span>
-                    </div>
-                    <button className="icon-btn" onClick={() => setContextPreview(null)} title="关闭上下文预览" aria-label="关闭上下文预览">×</button>
-                  </div>
-                  <p className="context-preview-note">预览 · 可能产生费用 · 只读</p>
-                  <details className="context-preview-section">
-                    <summary>Agent 角色规则</summary>
-                    <pre>{contextPreview.system_prompt}</pre>
-                  </details>
-                  {contextPreview.segments.map((segment) => (
-                    <details className="context-preview-section" key={`${segment.label}-${segment.chars}`}>
-                      <summary>
-                        <span>{segment.label}</span>
-                        <small>{segment.chars.toLocaleString()} 字符{segment.truncated ? " · 已截断预览" : ""}</small>
-                      </summary>
-                      <pre>{segment.content}</pre>
-                    </details>
-                  ))}
-                </section>
-              )}
-            </section>
+
 
             <AgentRunInspector
               run={runtime.lastAgentRun}
@@ -5569,299 +5866,7 @@ export function BookStudioWorkspace() {
               onRejectProposal={(proposal) => void rejectAgentProposal(proposal)}
             />
 
-            {isChapterWorkbench && chapterFlow && (
-              <section className="panel next-action-panel chapter-candidate-panel">
-                <div className="panel-title">
-                  <Sparkles size={14} />
-                  候选稿
-                </div>
-                <div className="chapter-candidate-card">
-                  <div className="chapter-candidate-card-head">
-                    <strong>
-                      {chapterFlow.bodyArtifact
-                        ? `${chapterFlow.bodyArtifact.stage === "revision" ? "修订稿" : "正文"} v${chapterFlow.bodyArtifact.version}`
-                        : "尚无候选稿"}
-                    </strong>
-                    <span>{chapterFlow.label}</span>
-                  </div>
-                  {chapterFlow.reviewArtifact && (
-                    <p>
-                      试读报告：{chapterFlow.reviewIssueCount > 0 ? `发现 ${chapterFlow.reviewIssueCount} 个问题` : "未发现结构化问题"}
-                    </p>
-                  )}
-                </div>
-              </section>
-            )}
 
-            <details className="tools-group">
-              <summary>质量与连续性</summary>
-              <div className="tools-group-content">
-
-            <section className="panel">
-              <div className="panel-title">
-                <BarChart3 size={14} />
-                质量检查
-              </div>
-              <button
-                onClick={analyzeChapterGate}
-                disabled={
-                  !detail ||
-                  !selectedChapter ||
-                  !selectedArtifact ||
-                  (selectedArtifact.stage !== "draft" && selectedArtifact.stage !== "revision") ||
-                  Boolean(busy)
-                }
-              >
-                <Check size={14} /> 通过前检查
-              </button>
-              {chapterGateReport?.recommended_action === "split" && (
-                <button
-                  onClick={generateSplitPlan}
-                  disabled={!detail || !selectedChapter || !selectedArtifact || Boolean(busy)}
-                >
-                  <Rows3 size={14} /> 生成重规划方案
-                </button>
-              )}
-              {chapterGateReport && (
-                <div className="quality-report">
-                  <p className="quality-subtle">
-                    检查对象：
-                    {gateArtifact
-                      ? `${gateArtifact.stage === "revision" ? "修订稿" : "草稿"} v${gateArtifact.version} · artifact #${gateArtifact.id}`
-                      : `artifact #${chapterGateReport.artifact_id}`}
-                  </p>
-                  <div className={`quality-score ${chapterGateReport.passed ? "strong" : "weak"}`}>
-                    <strong>{chapterGateReport.blockers.length}</strong>
-                    <span>{chapterGateReport.passed ? "通过" : "阻断"}</span>
-                  </div>
-                  <p className="quality-summary">{chapterGateReport.summary}</p>
-                  <p className="quality-summary">
-                    建议动作：{recommendationLabel(chapterGateReport.recommended_action)} · {chapterGateReport.action_reason}
-                  </p>
-                  <div className="quality-warnings">
-                    {chapterGateReport.blockers.map((blocker, index) => (
-                      <article className="quality-warning" key={`${blocker.kind}-${blocker.title}-${index}`}>
-                        <strong>{blocker.title}</strong>
-                        <p>{blocker.detail}</p>
-                        <span>{blocker.kind} · {blocker.severity} · {blocker.suggestion}</span>
-                      </article>
-                    ))}
-                    {chapterGateReport.blockers.length === 0 && (
-                      <div className="empty-inline">无硬阻断</div>
-                    )}
-                  </div>
-                </div>
-              )}
-              {chapterSplitPlan && (
-                <div className="quality-report">
-                  <div className="quality-score needs_revision">
-                    <strong>重规划</strong>
-                    <span>{chapterSplitPlan.suggested_current_title} {"->"} {chapterSplitPlan.suggested_next_title}</span>
-                  </div>
-                  <p className="quality-summary">{chapterSplitPlan.rationale}</p>
-                  <div className="button-row split-plan-actions">
-                    <button onClick={useSplitPlanForRevision} disabled={Boolean(busy)}>
-                      <RefreshCcw size={14} /> 写入修订要求
-                    </button>
-                    <button onClick={createOrOpenNextChapterFromSplit} disabled={Boolean(busy)}>
-                      <Plus size={14} /> 创建/打开下一章
-                    </button>
-                    <button onClick={applySplitCurrentTitle} disabled={!selectedChapter || Boolean(busy)}>
-                      <Edit3 size={14} /> 应用当前章标题
-                    </button>
-                  </div>
-                  <div className="quality-warnings">
-                    <article className="quality-warning">
-                      <strong>当前章任务</strong>
-                      <p>{chapterSplitPlan.current_chapter_mission}</p>
-                      <span>建议标题：{chapterSplitPlan.suggested_current_title}</span>
-                    </article>
-                    <article className="quality-warning">
-                      <strong>下一章任务</strong>
-                      <p>{chapterSplitPlan.next_chapter_mission}</p>
-                      <span>建议标题：{chapterSplitPlan.suggested_next_title}</span>
-                    </article>
-                  </div>
-                  <div className="split-plan-grid">
-                    <article className="quality-warning">
-                      <strong>当前章主保留</strong>
-                      <ul className="split-plan-list">
-                        {chapterSplitPlan.keep_in_current.map((item, index) => (
-                          <li key={`keep-${index}`}>{item}</li>
-                        ))}
-                      </ul>
-                    </article>
-                    <article className="quality-warning">
-                      <strong>后移到下一章</strong>
-                      <ul className="split-plan-list">
-                        {chapterSplitPlan.move_to_next.map((item, index) => (
-                          <li key={`move-${index}`}>{item}</li>
-                        ))}
-                      </ul>
-                    </article>
-                    <article className="quality-warning">
-                      <strong>当前章收尾节拍</strong>
-                      <ul className="split-plan-list">
-                        {chapterSplitPlan.carryover_closing_beats.map((item, index) => (
-                          <li key={`close-${index}`}>{item}</li>
-                        ))}
-                      </ul>
-                    </article>
-                    <article className="quality-warning">
-                      <strong>下一章开场节拍</strong>
-                      <ul className="split-plan-list">
-                        {chapterSplitPlan.next_chapter_opening_beats.map((item, index) => (
-                          <li key={`open-${index}`}>{item}</li>
-                        ))}
-                      </ul>
-                    </article>
-                  </div>
-                </div>
-              )}
-              {qualityReport && (
-                <div className="quality-report">
-                  <p className="quality-subtle">
-                    检查对象：
-                    {qualityArtifact
-                      ? `${qualityArtifact.stage === "revision" ? "修订稿" : qualityArtifact.stage === "draft" ? "草稿" : qualityArtifact.stage} v${qualityArtifact.version} · artifact #${qualityArtifact.id}`
-                      : `artifact #${qualityReport.artifact_id}`}
-                  </p>
-                  <div className={`quality-score ${qualityReport.verdict}`}>
-                    <strong>{qualityReport.score}</strong>
-                    <span>{qualityVerdictLabel(qualityReport.verdict)}</span>
-                  </div>
-                  <p className="quality-summary">{qualityReport.summary}</p>
-                  <div className="quality-metrics">
-                    {qualityReport.metrics.slice(0, 8).map((metric) => (
-                      <div className="quality-metric" key={metric.label}>
-                        <span>{metric.label}</span>
-                        <strong>{formatMetricValue(metric.value, metric.unit)}</strong>
-                      </div>
-                    ))}
-                  </div>
-                  <div className="quality-warnings">
-                    {qualityReport.warnings.slice(0, 4).map((warning) => (
-                      <article className="quality-warning" key={warning.title}>
-                        <strong>{warning.title}</strong>
-                        <p>{warning.detail}</p>
-                        <span>{warning.suggestion}</span>
-                      </article>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </section>
-
-            <section className="panel">
-              <div className="panel-title">
-                <Rows3 size={14} />
-                连续性审校
-              </div>
-              <button
-                onClick={reviewContinuity}
-                disabled={!detail || detail.chapters.length < 2 || Boolean(busy)}
-              >
-                <Rows3 size={14} /> 审校多章衔接
-              </button>
-              {continuityReport && (
-                <div className="quality-report">
-                  <div className={`quality-score ${continuityReport.verdict}`}>
-                    <strong>{continuityReport.chapter_titles.length}</strong>
-                    <span>{qualityVerdictLabel(continuityReport.verdict)}</span>
-                  </div>
-                  <p className="quality-summary">{continuityReport.summary}</p>
-                  <div className="quality-warnings">
-                    {continuityReport.issues.map((issue, index) => (
-                      <article className="quality-warning" key={`${issue.issue_type}-${index}`}>
-                        <strong>{issue.issue_type}</strong>
-                        <p>{issue.reason}</p>
-                        <span>{issue.chapters.join(" / ")} · {issue.suggestion}</span>
-                      </article>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </section>
-
-            </div>
-            </details>
-
-            <details className="tools-group">
-              <summary>资料检索</summary>
-              <div className="tools-group-content">
-            <section className="panel">
-              <div className="panel-title">
-                <Search size={14} />
-                历史检索
-              </div>
-              <textarea
-                rows={3}
-                value={contextQuery}
-                placeholder="搜索旧人物、物件、线索或事件"
-                onChange={(event) => {
-                  setContextQuery(event.target.value);
-                  setContextRerank(null);
-                }}
-              />
-              <div className="context-search-actions">
-                <button onClick={searchContext} disabled={!detail || !contextQuery.trim() || Boolean(busy)}>
-                  <Search size={14} /> 检索全书资料
-                </button>
-                <button
-                  className="secondary-action"
-                  onClick={rerankContext}
-                  disabled={!detail || contextSnippets.length === 0 || Boolean(busy)}
-                >
-                  <Sparkles size={14} /> AI 筛选
-                </button>
-              </div>
-              {contextSnippets.length > 0 && (
-                <div className="context-result-group">
-                  <div className="context-result-group-head">
-                    <strong>原始召回结果</strong>
-                    <span>{contextSnippets.length} 条</span>
-                  </div>
-                  <div className="context-results">
-                  {contextSnippets.map((snippet, index) => (
-                    <article className="context-snippet" key={`${snippet.source_label}-${snippet.matched_term}-${index}`}>
-                      <div className="context-snippet-head">
-                        <strong>{snippet.source_label}</strong>
-                        <span>{snippet.matched_term}</span>
-                      </div>
-                      <p>{snippet.content}</p>
-                    </article>
-                  ))}
-                  </div>
-                </div>
-              )}
-              {contextRerank && (
-                <div className="context-result-group context-rerank-group">
-                  <div className="context-result-group-head">
-                    <strong>AI 筛选结果</strong>
-                    <span>{contextRerank.status === "fallback" ? "原始候选回退" : `${contextRerank.selected.length} 条`}</span>
-                  </div>
-                  {contextRerank.error && <p className="context-rerank-error">{contextRerank.error}</p>}
-                  {contextRerank.selected.length > 0 ? (
-                    <div className="context-results">
-                      {contextRerank.selected.map((snippet) => (
-                        <article className="context-snippet" key={`reranked-${snippet.candidate_id}`}>
-                          <div className="context-snippet-head">
-                            <strong>{snippet.source_label}</strong>
-                            <span>{snippet.category} · {snippet.matched_term}</span>
-                          </div>
-                          <p>{snippet.content}</p>
-                          <small>{snippet.reason}</small>
-                        </article>
-                      ))}
-                    </div>
-                  ) : <p className="context-rerank-empty">暂无相关候选</p>}
-                </div>
-              )}
-            </section>
-
-
-            </div>
-            </details>
 
               </div>
             </details>
