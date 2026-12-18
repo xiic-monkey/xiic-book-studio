@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { ChevronRight } from "lucide-react";
+import { AlertTriangle, ChevronRight, Copy, Pencil, RefreshCcw } from "lucide-react";
 import type { ActionProposal, AgentRunSummary, RunEvent, ToolInvocation } from "../../types";
 import {
   AssistantNarrationRow,
@@ -12,7 +12,7 @@ import {
   assistantToolGlyph,
 } from "../agent-runs/ConversationTimelineRows";
 import { proposalTypeLabel, toolLabel } from "../agent-runs/toolLabels";
-import type { AssistantFeedItem, AssistantToolItem } from "./timeline";
+import type { AssistantFeedItem, AssistantRetryContext, AssistantToolItem } from "./timeline";
 import {
   childRunState,
   childRunStatusLabel,
@@ -47,6 +47,12 @@ type RunTimelineProps = {
   liveOutputItemId?: string | null;
   onOpenCandidate?: () => void;
   candidateLabel?: string;
+  /** 运行失败后就地重试：带上这条运行当初收到的指令。 */
+  onRetryRun?: (prompt: string, context?: AssistantRetryContext) => void;
+  /** 复制提问或答复。 */
+  onCopyMessage?: (content: string) => void;
+  /** 把提问放回输入框，改完再发。 */
+  onEditMessage?: (content: string) => void;
 };
 
 function toolSections(invocation: ToolInvocation | undefined) {
@@ -117,7 +123,8 @@ function useNowTick(active: boolean) {
 function TimelineRows({ items, isMainRun, ...props }: {
   items: AssistantFeedItem[];
   isMainRun: boolean;
-} & Props & Pick<RunTimelineProps, "lastOutputItemId" | "liveOutputItemId" | "onOpenCandidate" | "candidateLabel">) {
+} & Props & Pick<RunTimelineProps, "lastOutputItemId" | "liveOutputItemId" | "onOpenCandidate" | "candidateLabel"
+  | "onRetryRun" | "onCopyMessage" | "onEditMessage">) {
   const [childOverrides, setChildOverrides] = useState<Record<number, boolean>>({});
   const { summaries, onRequestPayloads } = props;
   // 只要这一层里有运行中的子任务，就启动静默计时。
@@ -132,7 +139,51 @@ function TimelineRows({ items, isMainRun, ...props }: {
       case "user":
         return (
           <article className="assistant-message assistant-message-user" key={item.id}>
-            <div className="assistant-message-body"><p>{item.content}</p></div>
+            <div className="assistant-message-body">
+              <p>{item.content}</p>
+              <div className="assistant-message-actions">
+                {props.onCopyMessage && (
+                  <button
+                    type="button"
+                    className="assistant-message-action"
+                    title="复制"
+                    aria-label="复制这条提问"
+                    onClick={() => props.onCopyMessage?.(item.content)}
+                  >
+                    <Copy size={12} />
+                  </button>
+                )}
+                {props.onEditMessage && (
+                  <button
+                    type="button"
+                    className="assistant-message-action"
+                    title="编辑后重发"
+                    aria-label="编辑后重发这条提问"
+                    onClick={() => props.onEditMessage?.(item.content)}
+                  >
+                    <Pencil size={12} />
+                  </button>
+                )}
+              </div>
+            </div>
+          </article>
+        );
+      case "run_failure":
+        return (
+          <article className="assistant-run-failure" key={item.id}>
+            <AlertTriangle size={14} />
+            <div className="assistant-run-failure-body">
+              <p>{item.content}</p>
+              {props.onRetryRun && item.retryPrompt.trim() && (
+                <button
+                  type="button"
+                  className="assistant-run-failure-retry"
+                  onClick={() => props.onRetryRun?.(item.retryPrompt, item.retryContext)}
+                >
+                  <RefreshCcw size={12} /> 重试
+                </button>
+              )}
+            </div>
           </article>
         );
       case "memory_warning":
@@ -214,6 +265,9 @@ function TimelineRows({ items, isMainRun, ...props }: {
                 onApplyProposal={props.onApplyProposal}
                 onRejectProposal={props.onRejectProposal}
                 actionBusy={props.actionBusy}
+                onRetryRun={props.onRetryRun}
+                onCopyMessage={props.onCopyMessage}
+                onEditMessage={props.onEditMessage}
               />
             )}
           </AssistantSubagentRow>
@@ -231,12 +285,25 @@ function TimelineRows({ items, isMainRun, ...props }: {
             <div className="assistant-message-body">
               {/* 对齐原生 harness：正文全文直出，不做"查看全文"折叠。 */}
               <p>{text}</p>
-              {!isLiveOutput && item.id === props.lastOutputItemId && props.onOpenCandidate && (
-                <button type="button" className="assistant-output-link" onClick={props.onOpenCandidate}>
-                  {props.candidateLabel ?? "打开候选稿"}
-                  <ChevronRight size={12} />
-                </button>
-              )}
+              <div className="assistant-message-actions">
+                {!isLiveOutput && props.onCopyMessage && (
+                  <button
+                    type="button"
+                    className="assistant-message-action"
+                    title="复制"
+                    aria-label="复制这条回复"
+                    onClick={() => props.onCopyMessage?.(text)}
+                  >
+                    <Copy size={12} />
+                  </button>
+                )}
+                {!isLiveOutput && item.id === props.lastOutputItemId && props.onOpenCandidate && (
+                  <button type="button" className="assistant-output-link" onClick={props.onOpenCandidate}>
+                    {props.candidateLabel ?? "打开候选稿"}
+                    <ChevronRight size={12} />
+                  </button>
+                )}
+              </div>
             </div>
           </article>
         );

@@ -1,4 +1,4 @@
-import type { ActionProposal, RunEvent, ToolInvocation } from "../../types";
+import type { ActionProposal, RunEvent, Stage, ToolInvocation } from "../../types";
 
 /*
  * Agent 面板时间线的纯逻辑：RunEvent 流 -> 可视化条目。
@@ -53,9 +53,38 @@ export type AssistantTimelineItem =
 export type AssistantChatItem =
   | { kind: "user"; id: string; content: string; order: number }
   | { kind: "output"; id: string; content: string; order: number }
+  | {
+    kind: "run_failure";
+    id: string;
+    content: string;
+    order: number;
+    retryPrompt: string;
+    /** 重试要和当初那次提交同上下文：阶段与来源产物不能丢。 */
+    retryContext?: AssistantRetryContext;
+  }
   | { kind: "memory_warning"; id: string; content: string; order: number };
 
 export type AssistantFeedItem = AssistantTimelineItem | AssistantChatItem;
+
+/** 重试一次运行需要的上下文。 */
+export type AssistantRetryContext = {
+  stage?: Stage;
+  sourceArtifactId?: number | null;
+};
+
+/**
+ * 本地消息落到时间线的哪一行。
+ *
+ * 运行失败的消息要能就地重试，所以单独成行而不是混在答复里；
+ * 提问与普通答复各走各的既有行型。
+ */
+export function assistantChatItemKind(
+  role: "user" | "assistant",
+  hasRetryPrompt = false,
+): AssistantChatItem["kind"] {
+  if (role === "user") return "user";
+  return hasRetryPrompt ? "run_failure" : "output";
+}
 
 const TERMINAL_KINDS = ["completed", "failed", "cancelled"];
 /** 落库的终态播报（父 run 的最终答复）状态：这些文本同时已作为 assistant 消息呈现，不再入时间线。 */

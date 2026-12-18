@@ -7597,3 +7597,217 @@ input:focus, textarea:focus, select:focus {
     transition: none;
   }
 }
+
+/* ========== Agent 工作区 v3：历史窗口、消息动作、失败重试 ========== */
+
+/* 会话流外壳：承载「加载更早」与「回到底部」两个浮层控件。 */
+.assistant-feed-shell {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  flex-direction: column;
+}
+
+.assistant-history-more {
+  display: flex;
+  justify-content: center;
+  padding-bottom: 2px;
+}
+
+.assistant-history-more button {
+  min-height: 24px;
+  padding: 2px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.assistant-history-more button:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.assistant-feed-back-to-bottom {
+  position: absolute;
+  right: 14px;
+  bottom: 10px;
+  z-index: 2;
+  width: 26px;
+  min-height: 26px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 12%);
+}
+
+.assistant-feed-back-to-bottom:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+/* 消息动作：悬停显现，避免静态行显得拥挤。 */
+.assistant-message-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.assistant-message-action {
+  width: 22px;
+  min-height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--text-muted);
+  opacity: 0;
+  transition: opacity 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.assistant-message:hover .assistant-message-action,
+.assistant-message-action:focus-visible {
+  opacity: 1;
+}
+
+.assistant-message-action:hover {
+  color: var(--text-primary);
+}
+
+/* 运行失败：单独成行，可以就地重试。 */
+.assistant-run-failure {
+  display: flex;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--danger-border, var(--border));
+  border-radius: 8px;
+  background: var(--bg-primary);
+  color: var(--danger);
+}
+
+.assistant-run-failure-body {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.assistant-run-failure-body p {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.assistant-run-failure-retry {
+  justify-self: start;
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.assistant-run-failure-retry:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+/* 会话改名：标签就地变成输入框。 */
+.assistant-conversation-rename {
+  width: 100%;
+  min-width: 0;
+  min-height: 24px;
+  padding: 2px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+/* ========== Agent 工作区 v3：会话头作用域、待确认徽标、收起面板 ========== */
+
+.assistant-workspace-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+}
+
+.assistant-scope-chip,
+.assistant-pending-badge {
+  min-height: 22px;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.assistant-scope-chip:hover,
+.assistant-pending-badge:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.assistant-scope-chip.is-all {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.assistant-pending-badge {
+  border-color: var(--warning-border, var(--border));
+  color: var(--warning, var(--text-secondary));
+}
+
+.assistant-panel-collapse,
+.assistant-panel-rail-toggle {
+  width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--text-muted);
+}
+
+.assistant-panel-collapse:hover,
+.assistant-panel-rail-toggle:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+/* 收起后的竖条：只留展开入口与状态提示。 */
+.assistant-panel.is-collapsed {
+  width: 46px;
+  min-width: 46px;
+  overflow: hidden;
+}
+
+.assistant-panel-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 0;
+}
+
+.assistant-panel-rail-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--warning, var(--text-secondary));
+  color: var(--bg-primary);
+  font-size: 11px;
+}

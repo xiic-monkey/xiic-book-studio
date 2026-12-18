@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ActionProposal, RunEvent, ToolInvocation } from "../../types";
 import type { AssistantTimelineItem, AssistantToolItem } from "./timeline";
 import {
+  assistantChatItemKind,
   attachPendingProposals,
   backfillTimelineFromSummary,
   buildAssistantTimeline,
@@ -18,6 +19,17 @@ import {
   toolGroupCountsLabel,
   toolMetaLabel,
 } from "./timeline";
+
+describe("assistantChatItemKind", () => {
+  it("提问走提问行，答复走答复行", () => {
+    expect(assistantChatItemKind("user")).toBe("user");
+    expect(assistantChatItemKind("assistant")).toBe("output");
+  });
+
+  it("带重试提示的失败消息单独成行", () => {
+    expect(assistantChatItemKind("assistant", true)).toBe("run_failure");
+  });
+});
 
 const BASE_TIME = Date.parse("2026-10-31T10:00:00.000Z");
 
@@ -441,4 +453,3 @@ describe("attachPendingProposals", () => {
     expect(attachPendingProposals([tool(4, 1)], [proposal(9, null)])).toHaveLength(1);
   });
 });
-

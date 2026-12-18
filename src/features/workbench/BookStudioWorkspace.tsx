@@ -44,8 +44,14 @@ import {
   AssistantNarrationRow,
 } from "../agent-runs/ConversationTimelineRows";
 import { RunTimeline } from "../assistant-panel/RunTimeline";
-import type { AssistantChatItem, AssistantFeedItem, AssistantTimelineItem } from "../assistant-panel/timeline";
+import type {
+  AssistantChatItem,
+  AssistantFeedItem,
+  AssistantRetryContext,
+  AssistantTimelineItem,
+} from "../assistant-panel/timeline";
 import {
+  assistantChatItemKind,
   attachPendingProposals,
   backfillTimelineFromSummary,
   buildAssistantTimeline,
@@ -54,6 +60,14 @@ import {
   mergeRunEvents,
   runStatusLabel,
 } from "../assistant-panel/timeline";
+import {
+  hasEarlierItems,
+  HISTORY_MESSAGE_LIMIT,
+  HISTORY_MESSAGE_STEP,
+  HISTORY_RUN_LIMIT,
+  HISTORY_RUN_STEP,
+  nextHistoryWindow,
+} from "../assistant-panel/history";
 import type {
   ActionProposal,
   Conversation,
@@ -375,6 +389,31 @@ export function scrollFeedToBottom(
   node.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
 }
 
+/** 复制文本：优先异步剪贴板，失败时退回 execCommand。 */
+async function copyTextToClipboard(content: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(content);
+      return true;
+    }
+  } catch {
+    // 无权限或非安全上下文时退回 execCommand。
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = content;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const copied = document.execCommand("copy");
+    document.body.removeChild(area);
+    return copied;
+  } catch {
+    return false;
+  }
+}
+
 /** 部分采纳是成功而不是错误：已落地的资料要讲清楚，还缺什么也要讲清楚。 */
 export function partialConfirmationNotice(result: CurrentPlanConfirmationResult): string {
   const adopted = [
@@ -467,7 +506,16 @@ type AssistantMessageOptions = {
   storyArchitectMode?: StoryArchitectMode | null;
   referenceSelection?: ReferenceSelection | null;
 };
-type AssistantChatMessage = { id: string; role: "user" | "assistant"; content: string; order: number };
+type AssistantChatMessage = {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  order: number;
+  /** 运行失败时保留当初的指令，面板据此提供「重试」。 */
+  retryPrompt?: string;
+  /** 重试要和当初那次提交同上下文：阶段与来源产物不能丢。 */
+  retryContext?: AssistantRetryContext;
+};
 
 /**
  * 一个会话的运行时状态。
@@ -504,6 +552,7 @@ function emptyConversationRuntime(): ConversationRuntime {
 }
 
 const ASSISTANT_PANEL_WIDTH_STORAGE_KEY = "book-studio.agent-panel-width";
+const ASSISTANT_PANEL_COLLAPSED_STORAGE_KEY = "book-studio.agent-panel-collapsed";
 const ASSISTANT_PANEL_DEFAULT_WIDTH = 360;
 const ASSISTANT_PANEL_MIN_WIDTH = 300;
 const ASSISTANT_PANEL_MAX_WIDTH = 520;
@@ -670,7 +719,25 @@ export function BookStudioWorkspace() {
   const [conversationRuntimes, setConversationRuntimes] = useState<Record<number, ConversationRuntime>>({});
   const [cancellingChildRunIds, setCancellingChildRunIds] = useState<number[]>([]);
   const [delegatedRunEvents, setDelegatedRunEvents] = useState<Record<number, RunEvent[]>>({});
-  const [runSummariesById, setRunSummariesById] = useState<Record<number, AgentRunSummary>>({});
+ const [runSummariesById, setRunSummariesById] = useState<Record<number, AgentRunSummary>>({});
+  // 每个主运行当初收到的指令与上下文：失败后重试要按同样的条件再跑一次。
+  const [runRetryContexts, setRunRetryContexts] = useState<Record<number, {
+    prompt: string;
+    context?: AssistantRetryContext;
+  }>>({});
+  // 历史窗口：面板默认只显示最近一小段，更早的按需取回，不再静默截断。
+  const [historyMessageWindow, setHistoryMessageWindow] = useState(HISTORY_MESSAGE_STEP);
+  const [historyRunWindow, setHistoryRunWindow] = useState(HISTORY_RUN_STEP * 2);
+  const [feedAwayFromBottom, setFeedAwayFromBottom] = useState(false);
+  const [renamingConversationId, setRenamingConversationId] = useState<number | null>(null);
+  const [conversationRenameDraft, setConversationRenameDraft] = useState("");
+  // 面板可以整条收起；写作时需要正文空间。
+  const [assistantPanelCollapsed, setAssistantPanelCollapsed] = useState(() => {
+    if (typeof window === "undefined") return false;
+    return window.localStorage.getItem(ASSISTANT_PANEL_COLLAPSED_STORAGE_KEY) === "true";
+  });
+  // 会话默认只看当前章节；用户显式切到「全书」才放宽，避免跨章串台。
+  const [chapterScopeAll, setChapterScopeAll] = useState(false);
   const [versionDrawerOpen, setVersionDrawerOpen] = useState(false);
   const [qualityReport, setQualityReport] = useState<QualityReport | null>(null);
   const [continuityReport, setContinuityReport] = useState<ContinuityReport | null>(null);
@@ -749,6 +816,8 @@ export function BookStudioWorkspace() {
   const assistantFeedRef = useRef<HTMLDivElement | null>(null);
   const assistantStickToBottomRef = useRef(true);
   const mainFeedScrollTopRef = useRef<number | null>(null);
+  // 载入更早的历史后要把视口按原位挪回去，否则内容会突然往下跳。
+  const historyRestoreRef = useRef<{ height: number; top: number } | null>(null);
   const assistantPanelRef = useRef<HTMLElement | null>(null);
   const bookMenuRef = useRef<HTMLDivElement | null>(null);
   const autoFilledReviewArtifactRef = useRef<string | null>(null);
@@ -1147,8 +1216,9 @@ export function BookStudioWorkspace() {
     let disposed = false;
     const parentRuns = detail.workflow_runs
       .filter((run) => run.run_kind === "orchestrator")
-      .filter((run) => run.chapter_id == null || run.chapter_id === selectedChapterId)
-      .slice(0, 8);
+      .filter((run) => chapterScopeAll || run.chapter_id == null || run.chapter_id === selectedChapterId)
+      // 历史窗口可加宽：默认只重建最近几轮，更早的轮次由「加载更早」取回。
+      .slice(0, historyRunWindow);
     const parentIds = new Set(parentRuns.map((run) => run.id));
     const childRuns = detail.workflow_runs.filter(
       (run) => run.parent_run_id != null && parentIds.has(run.parent_run_id),
@@ -1185,7 +1255,7 @@ export function BookStudioWorkspace() {
     return () => {
       disposed = true;
     };
-  }, [detail, selectedChapterId, selectedProjectId]);
+  }, [chapterScopeAll, detail, selectedChapterId, selectedProjectId, historyRunWindow]);
 
   useEffect(() => {
     setContextPreview(null);
@@ -1216,6 +1286,11 @@ export function BookStudioWorkspace() {
     if (typeof window === "undefined") return;
     window.localStorage.setItem(ASSISTANT_PANEL_WIDTH_STORAGE_KEY, String(assistantPanelWidth));
   }, [assistantPanelWidth]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem(ASSISTANT_PANEL_COLLAPSED_STORAGE_KEY, String(assistantPanelCollapsed));
+  }, [assistantPanelCollapsed]);
 
   useEffect(() => {
     if (!detail) return;
@@ -1614,22 +1689,53 @@ export function BookStudioWorkspace() {
       });
   }, [detail, selectedChapter]);
 
-  const visibleMessages = useMemo(() => {
+  /** 当前会话与章节下已取到的全部消息（尚未按窗口裁剪）。 */
+  const visibleMessagePool = useMemo(() => {
     if (!detail) return [];
     return detail.messages
       // 多会话并行：每条会话只看自己那条线程的消息。
       .filter((message) => message.conversation_id == null || message.conversation_id === activeConversationId)
-      .filter((message) => message.chapter_id == null || message.chapter_id === selectedChapterId)
-      .slice(0, 12);
-  }, [detail, selectedChapterId, activeConversationId]);
+      .filter((message) => chapterScopeAll || message.chapter_id == null || message.chapter_id === selectedChapterId);
+  }, [chapterScopeAll, detail, selectedChapterId, activeConversationId]);
+
+  /** 面板只展示最近一段，更早的由「加载更早」按需取回。 */
+  const visibleMessages = useMemo(
+    () => visibleMessagePool.slice(0, historyMessageWindow),
+    [visibleMessagePool, historyMessageWindow],
+  );
+
+  /**
+   * 还有更早的历史可取吗？
+   *
+   * 只看池子里是否还有没展示的内容：按钮点不动比按钮不出现更糟。
+   * 后端项目级取数上限（消息 200 条、运行 100 条）之外的历史需要新的分页命令，
+   * 那是 P1 的后端契约，不在这里假装能取到。
+   */
+  const earlierHistoryAvailable = useMemo(() => {
+    const messagePool = visibleMessagePool.length;
+    const runPool = (detail?.workflow_runs ?? []).filter(
+      (run) => run.run_kind === "orchestrator"
+        && (chapterScopeAll || run.chapter_id == null || run.chapter_id === selectedChapterId),
+    ).length;
+    const hasEarlierMessages = hasEarlierItems(messagePool, visibleMessages.length);
+    const hasEarlierRuns = hasEarlierItems(runPool, historyRunWindow);
+    return hasEarlierMessages || hasEarlierRuns;
+  }, [
+    chapterScopeAll,
+    detail,
+    historyRunWindow,
+    selectedChapterId,
+    visibleMessagePool.length,
+    visibleMessages.length,
+  ]);
 
   const visibleAssistantTimelineEvents = useMemo(
     () => runtime.timelineEvents.filter(
       // 编排事件不再整条丢弃：能渲染哪些 kind 由 timeline 的白名单决定（计划卡、委托播报、警示），
       // 终态答复仍由 assistant 消息呈现，不会在这里重复。
-      (event) => event.chapter_id == null || event.chapter_id === selectedChapterId,
+      (event) => chapterScopeAll || event.chapter_id == null || event.chapter_id === selectedChapterId,
     ),
-    [runtime.timelineEvents, selectedChapterId],
+    [chapterScopeAll, runtime.timelineEvents, selectedChapterId],
   );
 
   const orchestratorRunIsActive = useMemo(
@@ -1700,9 +1806,14 @@ export function BookStudioWorkspace() {
     for (const message of runtime.messages) {
       if (persistedKeys.has(assistantMessageKey(message.role, message.content))) continue;
       const base = { id: message.id, content: message.content, order: message.order };
-      localItems.push(message.role === "user"
-        ? { kind: "user", ...base }
-        : { kind: "output", ...base });
+      const kind = assistantChatItemKind(message.role, Boolean(message.retryPrompt));
+      localItems.push(
+         kind === "user"
+          ? { kind, ...base }
+          : kind === "run_failure"
+            ? { kind, ...base, retryPrompt: message.retryPrompt ?? "", retryContext: message.retryContext }
+            : { kind, ...base },
+      );
     }
     // 交接记忆重建失败必须可见：否则下一章会在无前情记忆的情况下静默续写。
     const memoryWarningItems: AssistantChatItem[] = detail
@@ -1832,8 +1943,47 @@ export function BookStudioWorkspace() {
   function handleAssistantFeedScroll() {
     const feed = assistantFeedRef.current;
     if (!feed) return;
-    assistantStickToBottomRef.current = isFeedScrolledToBottom(feed);
+    const atBottom = isFeedScrolledToBottom(feed);
+    assistantStickToBottomRef.current = atBottom;
+    setFeedAwayFromBottom(!atBottom);
   }
+
+  /** 上翻之后一键回到最新内容。 */
+  function scrollFeedBackToBottom() {
+    const feed = assistantFeedRef.current;
+    if (!feed) return;
+    assistantStickToBottomRef.current = true;
+    setFeedAwayFromBottom(false);
+    scrollFeedToBottom(feed);
+  }
+
+  /** 定位到待确认提议：时间线里有就地卡片就滚过去，没有就展开运行详情。 */
+  function focusPendingProposal() {
+    const row = assistantFeedRef.current?.querySelector(".assistant-proposal");
+    if (row) {
+      row.scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
+    setRuntimeAdvancedOpen(activeConversationId, true);
+    showNotice("在「工作区工具」里查看待确认提案");
+  }
+
+  /** 取回更早的消息与更早的主运行轮次。 */
+  function loadEarlierHistory() {
+    const feed = assistantFeedRef.current;
+    if (feed) historyRestoreRef.current = { height: feed.scrollHeight, top: feed.scrollTop };
+    setHistoryMessageWindow((current) => nextHistoryWindow(current, HISTORY_MESSAGE_STEP, HISTORY_MESSAGE_LIMIT));
+    setHistoryRunWindow((current) => nextHistoryWindow(current, HISTORY_RUN_STEP, HISTORY_RUN_LIMIT));
+  }
+
+  // 更早的内容插在顶部，渲染后按高度差把视口挪回原处。
+  useEffect(() => {
+    const restore = historyRestoreRef.current;
+    const feed = assistantFeedRef.current;
+    if (!restore || !feed) return;
+    historyRestoreRef.current = null;
+    feed.scrollTop = restore.top + (feed.scrollHeight - restore.height);
+  }, [historyMessageWindow, historyRunWindow]);
 
   // 输入框随内容自增高，上限 180px 后内部滚动。
   useEffect(() => {
@@ -2132,7 +2282,15 @@ export function BookStudioWorkspace() {
     if (summary.run.status === "failed") {
       const message = summary.run.error || "主 Agent 运行失败，请检查配置后重试。";
       setError(message);
-      appendAssistantMessage(`run-${runId}-failed`, `这次主 Agent 任务没有完成：${message}`, conversationId);
+      // 重试用当初那条指令：前端记得最准，后备是主 Agent 的运行输入（用户消息）。
+      const retry = runRetryContexts[runId];
+      appendAssistantMessage(
+        `run-${runId}-failed`,
+        `这次主 Agent 任务没有完成：${message}`,
+        conversationId,
+        retry?.prompt ?? summary.run.input,
+        retry?.context,
+      );
     } else if (summary.run.status === "cancelled") {
       appendAssistantMessage(`run-${runId}-cancelled`, "已停止主 Agent 任务，当前内容没有自动应用。", conversationId);
     } else if (summary.run.output.trim() && !events.some((event) => event.kind === "output_delta" && event.delta.trim())) {
@@ -2202,10 +2360,23 @@ export function BookStudioWorkspace() {
     })();
   }
 
-  function appendAssistantMessage(id: string, content: string, conversationId: number | null) {
+  function appendAssistantMessage(
+    id: string,
+    content: string,
+    conversationId: number | null,
+    retryPrompt?: string,
+    retryContext?: AssistantRetryContext,
+  ) {
     setRuntimeMessages(conversationId, (current) => {
       if (current.some((message) => message.id === id)) return current;
-      return [...current, { id, role: "assistant", content, order: Date.now() * 1000 }];
+      return [...current, {
+        id,
+        role: "assistant",
+        content,
+        order: Date.now() * 1000,
+        retryPrompt,
+        retryContext,
+      }];
     });
   }
 
@@ -2223,7 +2394,15 @@ export function BookStudioWorkspace() {
       if (event.kind === "failed") {
         const message = event.error ?? summary.run.error ?? "Agent 运行失败，请检查配置后重试。";
         setError(message);
-        appendAssistantMessage(`run-${event.run_id}-failed`, `这次${stageLabel(summary.run.stage)}任务没有完成：${message}`, conversationId);
+        // 只有主 Agent 的轮次能按原指令重发；阶段任务的输入是内部拼装的，重发语义不同。
+        const retry = runRetryContexts[event.run_id];
+        appendAssistantMessage(
+          `run-${event.run_id}-failed`,
+          `这次${stageLabel(summary.run.stage)}任务没有完成：${message}`,
+          conversationId,
+          summary.run.run_kind === "orchestrator" ? (retry?.prompt ?? summary.run.input) : undefined,
+          retry?.context,
+        );
       } else if (event.kind === "cancelled") {
         showNotice("Agent 运行已取消");
         appendAssistantMessage(`run-${event.run_id}-cancelled`, `已停止${stageLabel(summary.run.stage)}任务，当前内容没有自动应用。`, conversationId);
@@ -3089,6 +3268,17 @@ export function BookStudioWorkspace() {
         activeAgentRunIdRef.current = response.parent_run.id;
         rememberRunConversation(response.parent_run.id, conversationId);
         setRuntimeParentRunId(conversationId, response.parent_run.id);
+        // 记下这次提交的指令与上下文：失败后重试要按同样的条件再跑一次。
+        setRunRetryContexts((current) => ({
+          ...current,
+          [response.parent_run!.id]: {
+            prompt,
+            context: {
+              stage: options.stage,
+              sourceArtifactId: options.sourceArtifactId ?? null,
+            },
+          },
+        }));
         // The orchestrator is a conversation run. It must never occupy the
         // central artifact/output surface reserved for specialist child runs.
         setRuntimeStreamingRun(conversationId, null);
@@ -3100,6 +3290,28 @@ export function BookStudioWorkspace() {
       return response;
     });
     return result != null;
+  }
+
+  /** 复制提问或答复。 */
+  async function copyAssistantText(content: string) {
+    const copied = await copyTextToClipboard(content);
+    showNotice(copied ? "已复制" : "复制失败，请检查剪贴板权限", copied ? "info" : "warn");
+  }
+
+  /** 把提问放回输入框：改完再发，不直接替用户决定重发。 */
+  function editAssistantMessage(content: string) {
+    setRuntimeDraft(activeConversationId, content);
+    assistantInputRef.current?.focus();
+    showNotice("已填入输入框，可修改后发送");
+  }
+
+  /** 按当初那条指令重跑一次主 Agent。 */
+  async function retryAssistantRun(prompt: string, context?: AssistantRetryContext) {
+    if (!prompt.trim()) return;
+    await submitAssistantMessage(prompt, {
+      stage: context?.stage,
+      sourceArtifactId: context?.sourceArtifactId ?? null,
+    });
   }
 
   /** 自动命名的会话在第一次发言后改成这句话的摘要，方便多会话并行时分辨。 */
@@ -3230,6 +3442,34 @@ export function BookStudioWorkspace() {
     setActiveConversationId(conversationId);
     assistantStickToBottomRef.current = true;
     mainFeedScrollTopRef.current = null;
+  }
+
+  function startRenameConversation(conversationId: number) {
+    const conversation = conversations.find((item) => item.id === conversationId);
+    if (!conversation) return;
+    setRenamingConversationId(conversationId);
+    setConversationRenameDraft(conversation.title);
+  }
+
+  function cancelRenameConversation() {
+    setRenamingConversationId(null);
+    setConversationRenameDraft("");
+  }
+
+  /** 会话改名：自动命名之外的补充，让并行的会话能自己区分。 */
+  async function commitRenameConversation(conversationId: number) {
+    const title = conversationRenameDraft.trim();
+    setRenamingConversationId(null);
+    setConversationRenameDraft("");
+    if (!title || !selectedProjectId) return;
+    const conversation = conversations.find((item) => item.id === conversationId);
+    if (!conversation || conversation.title === title) return;
+    try {
+      const renamed = await api.renameConversation(selectedProjectId, conversationId, title);
+      setConversations((current) => current.map((item) => (item.id === conversationId ? renamed : item)));
+    } catch (err) {
+      setError(String(err));
+    }
   }
 
   /** 某个会话的主 Agent 是否还在跑（用于标签上的转圈提示）。 */
@@ -4856,6 +5096,7 @@ export function BookStudioWorkspace() {
           <>
           <div
             className={assistantPanelResizing ? "assistant-resize-handle dragging" : "assistant-resize-handle"}
+            hidden={assistantPanelCollapsed}
             role="separator"
             aria-label="调整 Agent 侧栏宽度"
             aria-orientation="vertical"
@@ -4872,9 +5113,27 @@ export function BookStudioWorkspace() {
           />
           <aside
             ref={assistantPanelRef}
-            className="assistant-panel assistant-panel-v2"
-            style={{ width: assistantPanelWidth, minWidth: assistantPanelWidth }}
+            className={`assistant-panel assistant-panel-v2${assistantPanelCollapsed ? " is-collapsed" : ""}`}
+            style={assistantPanelCollapsed ? undefined : { width: assistantPanelWidth, minWidth: assistantPanelWidth }}
           >
+            {assistantPanelCollapsed ? (
+              <div className="assistant-panel-rail">
+                <button
+                  type="button"
+                  className="assistant-panel-rail-toggle"
+                  onClick={() => setAssistantPanelCollapsed(false)}
+                  title="展开 Agent 工作区"
+                  aria-label="展开 Agent 工作区"
+                >
+                  <ChevronLeft size={15} />
+                </button>
+                {orchestratorRunIsActive && <Loader2 size={13} className="spin" />}
+                {pendingActionProposalCount > 0 && (
+                  <span className="assistant-panel-rail-badge">{pendingActionProposalCount}</span>
+                )}
+              </div>
+            ) : (
+              <>
             <header className="assistant-workspace-header">
               <div className="assistant-workspace-identity">
                 <div className="assistant-workspace-avatar"><Sparkles size={15} /></div>
@@ -4883,6 +5142,37 @@ export function BookStudioWorkspace() {
                   <span className="assistant-agent-role">主 Agent · 对话与任务编排</span>
                 </div>
               </div>
+              <div className="assistant-workspace-actions">
+                <button
+                  type="button"
+                  className={`assistant-scope-chip${chapterScopeAll ? " is-all" : ""}`}
+                  onClick={() => setChapterScopeAll((current) => !current)}
+                  title={chapterScopeAll ? "只看当前章节" : "看全书会话"}
+                  aria-label={chapterScopeAll ? "只看当前章节" : "看全书会话"}
+                >
+                  {chapterScopeAll ? "全书" : selectedChapter ? `第 ${selectedChapter.chapter_no} 章` : "当前章节"}
+                </button>
+                {pendingActionProposalCount > 0 && (
+                  <button
+                    type="button"
+                    className="assistant-pending-badge"
+                    onClick={focusPendingProposal}
+                    title="待确认提案"
+                    aria-label={`${pendingActionProposalCount} 条待确认提案`}
+                  >
+                    待确认 {pendingActionProposalCount}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="assistant-panel-collapse"
+                  onClick={() => setAssistantPanelCollapsed(true)}
+                  title="收起 Agent 工作区"
+                  aria-label="收起 Agent 工作区"
+                >
+                  <ChevronRight size={15} />
+                </button>
+              </div>
             </header>
 
             {/* 多会话并行：每个标签是一条独立对话，可同时在跑。 */}
@@ -4890,21 +5180,45 @@ export function BookStudioWorkspace() {
               {conversations.map((conversation) => {
                 const isActive = conversation.id === activeConversationId;
                 const isBusy = conversationIsBusy(conversation.id);
+                const isRenaming = renamingConversationId === conversation.id;
                 return (
                   <div
                     key={conversation.id}
                     className={`assistant-conversation-tab${isActive ? " is-active" : ""}`}
                   >
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={isActive}
-                      title={conversation.title}
-                      onClick={() => switchConversation(conversation.id)}
-                    >
-                      {isBusy && <Loader2 size={12} className="spin" />}
-                      <span className="assistant-conversation-tab-title">{conversation.title}</span>
-                    </button>
+                    {isRenaming ? (
+                      <input
+                        className="assistant-conversation-rename"
+                        value={conversationRenameDraft}
+                        autoFocus
+                        aria-label="会话名称"
+                        onChange={(event) => setConversationRenameDraft(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            void commitRenameConversation(conversation.id);
+                            return;
+                          }
+                          if (event.key === "Escape") {
+                            event.preventDefault();
+                            cancelRenameConversation();
+                          }
+                        }}
+                        onBlur={() => void commitRenameConversation(conversation.id)}
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        title={conversation.title}
+                        onClick={() => switchConversation(conversation.id)}
+                        onDoubleClick={() => startRenameConversation(conversation.id)}
+                      >
+                        {isBusy && <Loader2 size={12} className="spin" />}
+                        <span className="assistant-conversation-tab-title">{conversation.title}</span>
+                      </button>
+                    )}
                     {conversations.length > 1 && (
                       <button
                         type="button"
@@ -4912,6 +5226,7 @@ export function BookStudioWorkspace() {
                         title="删除会话"
                         aria-label={`删除会话 ${conversation.title}`}
                         onClick={() => void removeConversation(conversation.id)}
+                        disabled={isRenaming}
                       >
                         <X size={11} />
                       </button>
@@ -4930,11 +5245,17 @@ export function BookStudioWorkspace() {
               </button>
             </div>
 
+            <div className="assistant-feed-shell">
             <div
               ref={assistantFeedRef}
               className={`assistant-chat-feed${runtime.selectedSubagentRunId != null ? " assistant-chat-feed-subagent" : ""}`}
               onScroll={handleAssistantFeedScroll}
             >
+              {earlierHistoryAvailable && runtime.selectedSubagentRunId == null && (
+                <div className="assistant-history-more">
+                  <button type="button" onClick={loadEarlierHistory}>加载更早</button>
+                </div>
+              )}
               {assistantFeedItems.length === 0 && runtime.selectedSubagentRunId == null && (
                 <article className="assistant-message assistant-message-agent assistant-empty-state">
                   <div className="assistant-message-body">
@@ -4965,6 +5286,9 @@ export function BookStudioWorkspace() {
                   liveOutputItemId={liveOutputItemId}
                   onOpenCandidate={chapterFlow?.bodyArtifact ? openCandidatePanel : undefined}
                   candidateLabel={chapterFlow?.state === "adopted" ? "查看正文" : "打开候选稿"}
+                  onRetryRun={(prompt) => void retryAssistantRun(prompt)}
+                  onCopyMessage={(content) => void copyAssistantText(content)}
+                  onEditMessage={(content) => editAssistantMessage(content)}
                 />
               )}
 
@@ -5011,11 +5335,25 @@ export function BookStudioWorkspace() {
                     onApplyProposal={(proposal) => void applyAgentProposal(proposal)}
                     onRejectProposal={(proposal) => void rejectAgentProposal(proposal)}
                     actionBusy={busy != null}
+                    onRetryRun={(prompt) => void retryAssistantRun(prompt)}
+                    onCopyMessage={(content) => void copyAssistantText(content)}
                   />
                   <AssistantChatLoading active={Boolean(runtime.streamingRun) && !selectedSubagentTerminal} />
                 </>
               )}
 
+            </div>
+            {feedAwayFromBottom && runtime.selectedSubagentRunId == null && (
+              <button
+                type="button"
+                className="assistant-feed-back-to-bottom"
+                onClick={scrollFeedBackToBottom}
+                title="回到底部"
+                aria-label="回到底部"
+              >
+                <ChevronDown size={14} />
+              </button>
+            )}
             </div>
 
             <div className="assistant-composer-dock">
@@ -5528,6 +5866,8 @@ export function BookStudioWorkspace() {
               </div>
             </details>
             </div>
+              </>
+            )}
           </aside>
           </>
           )}
