@@ -5558,7 +5558,7 @@ export function BookStudioWorkspace() {
                 <div className="assistant-workspace-avatar"><Sparkles size={15} /></div>
                 <div>
                   <strong>Agent 工作区</strong>
-                  <span className="assistant-agent-role">主 Agent · 对话与任务编排</span>
+                  <span className="assistant-agent-role">主 Agent</span>
                 </div>
               </div>
               <div className="assistant-workspace-actions">
